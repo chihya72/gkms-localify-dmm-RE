@@ -12,6 +12,8 @@ internal static unsafe class OverlayTests
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void Key(int key,int down);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void Character(int value);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Pixels(byte* data,int capacity,out int width,out int height);
+    [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left,Top,Right,Bottom; }
+    [DllImport("user32.dll")] private static extern bool GetClientRect(nint window,out Rect rect);
     private static void Check(bool ok,string message) {if(!ok) throw new Exception("Overlay: "+message);}
     public static void Run(string work,string packages)
     {
@@ -37,7 +39,8 @@ internal static unsafe class OverlayTests
             var frame=Function<Number>("fixture_overlay_frame"); var shortcut=Function<Number>("fixture_overlay_toggle");
             void toggle() {var error=shortcut(); Check(error==0,$"Ctrl+U delivery failed at step {error}");}
             Check(frame()==0 && !overlay.Visible && overlay.RenderedFrames==0,"hidden overlay leaves game rendering alone");
-            Check(Function<Create>("GkmsOverlayWindow")()!=window,"panel has its own HWND");
+            var panelWindow=Function<Create>("GkmsOverlayWindow")();
+            Check(panelWindow!=0 && panelWindow!=window,"panel has its own HWND");
             toggle(); Check(overlay.Visible,"Ctrl+U opens overlay without launching a process");
             for(int i=0;i<3;i++) Check(frame()==0,"Present callback restores Unity viewport and render target");
             Check(overlay.RenderedFrames==3 && overlay.Visible,"Dear ImGui panel renders on the swap chain: "+string.Join("\n",messages));
@@ -144,10 +147,17 @@ internal static unsafe class OverlayTests
             toggle(); Check(frame()==0 && overlay.Visible,"render after resizing");
             Check(pixels(null,0,out var unchangedWidth,out var unchangedHeight)==size && unchangedWidth==width && unchangedHeight==height,"game rotation leaves manager size unchanged");
             var resize=Function<Resize>("fixture_overlay_resize");
+            var previous=(width,height);
             foreach(var (w,h) in new[]{(900,720),(1250,780),(720,960),(1040,800)})
             {
                 Check(resize(w,h)==0 && frame()==0 && frame()==0,"resize manager");
-                Check(pixels(null,0,out var rw,out var rh)>0 && rw==width+w-1040 && rh==height+h-800,"DX11 buffer follows client size");
+                // Windows can clamp the requested outer size to the desktop's tracking limits.
+                Check(GetClientRect(panelWindow,out var area),"read manager client size");
+                var client=(area.Right-area.Left,area.Bottom-area.Top);
+                Check(client!=previous,$"manager client size unchanged at {client} after requesting {w}x{h}");
+                previous=client;
+                Check(pixels(null,0,out var rw,out var rh)>0 && (rw,rh)==client,
+                    $"DX11 buffer {rw}x{rh} must match Win32 client {client} after requesting {w}x{h}");
                 Check(ImGuiNET.ImGui.GetIO().DisplaySize==new System.Numerics.Vector2(rw,rh),"ImGui viewport follows client size");
                 var bounds=typeof(GameOverlay).Assembly.GetType("Gkms.Manager.ImGuiAppearance")!.GetProperty("ModalCenter",System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.NonPublic)!;
                 Check((System.Numerics.Vector2)bounds.GetValue(null)! ==new System.Numerics.Vector2(rw,rh)*.5f,"manager fills the viewport");
