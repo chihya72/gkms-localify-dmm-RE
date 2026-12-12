@@ -1,0 +1,7 @@
+<Project>
+  <!-- CI tests the SDK just built from the framework checkout. This also works
+       when the independent plugin checkout still pins the previous package. -->
+  <ItemGroup Condition="'$(GkmsSdkUnderTest)' != ''">
+    <PackageReference Update="Gkms.Sdk" Version="[$(GkmsSdkUnderTest)]" />
+  </ItemGroup>
+</Project>

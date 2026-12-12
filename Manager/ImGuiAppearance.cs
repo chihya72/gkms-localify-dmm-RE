@@ -36,11 +36,20 @@ internal static class ImGuiAppearance
     {
         var io = ImGui.GetIO(); io.NativePtr->IniFilename = null; io.NativePtr->LogFilename = null;
         io.ConfigFlags |= ImGuiConfigFlags.NavEnableKeyboard;
-        io.Fonts.TexDesiredWidth=2048;
+        io.Fonts.TexDesiredWidth=4096;
+        io.Fonts.Flags|=ImFontAtlasFlags.NoPowerOfTwoHeight;
         var font = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "msyh.ttc");
         if (File.Exists(font))
         {
-            io.Fonts.Clear(); io.Fonts.AddFontFromFileTTF(font, 18 * scale, default, io.Fonts.GetGlyphRangesChineseFull());
+            io.Fonts.Clear();
+            var options=new ImFontConfigPtr(ImGuiNative.ImFontConfig_ImFontConfig());
+            try
+            {
+                // The complete CJK range at 200% otherwise exceeds DX11's texture height.
+                options.OversampleH=scale<=1.25f?2:1;
+                io.Fonts.AddFontFromFileTTF(font,18*scale,options,io.Fonts.GetGlyphRangesChineseFull());
+            }
+            finally { options.Destroy(); }
         }
         ImGui.StyleColorsDark(); var style = ImGui.GetStyle();
         style.WindowPadding = new Vector2(18, 16); style.FramePadding = new Vector2(8, 6);

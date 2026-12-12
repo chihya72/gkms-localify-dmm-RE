@@ -25,7 +25,7 @@ internal static unsafe class ManagerUiRegressionTests
     {
         Check(Directory.Exists(work), "use an existing output directory");
         Levels(); UnityLevels(); LocalCatalog(); ModalGeometry(); NativeInputAndScreenshots(work);
-        Console.WriteLine("Manager UI PASS: modal bounds/centering at three sizes and two scales, local catalog/search, severity filtering, UTF-16 IME input without duplicates, IME restoration, DX11 screenshots.");
+        Console.WriteLine("Manager UI PASS: modal bounds/centering at three sizes and two scales, local catalog/search, severity filtering, UTF-16 IME input without duplicates, IME isolation, DX11 screenshots.");
     }
     private sealed class LogContext : IPluginContext, IDisposable
     {
@@ -127,7 +127,7 @@ internal static unsafe class ManagerUiRegressionTests
         var module=NativeLibrary.Load(fixture);
         T Function<T>(string name) where T:Delegate => Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(module,name));
         var window=Function<Create>("fixture_overlay_create")(); Check(window!=0,"hidden test window");
-        var frame=Function<Number>("fixture_overlay_frame"); var toggle=Function<Call>("fixture_overlay_toggle");
+        var frame=Function<Number>("fixture_overlay_frame"); var toggle=Function<Number>("fixture_overlay_toggle");
         var messages=new List<string>();
         try
         {
@@ -136,19 +136,19 @@ internal static unsafe class ManagerUiRegressionTests
             Check(frame()==0,"bind native overlay"); toggle();
             void Draw() { Check(frame()==0 && overlay.Visible,"render: "+string.Join("\n",messages)); }
             Draw(); Draw();
-            Check(Function<Number>("fixture_overlay_has_ime")()==1,"overlay restores default IME when game disabled it");
+            Check(Function<Number>("fixture_panel_has_ime")()==1 && Function<Number>("fixture_overlay_has_ime")()==0,"manager owns its IME and does not modify the game context");
             var panel=Get(overlay,"panel"); var repository=Get(panel,"repositories");
             Set(repository,"initialized",true); // This regression is offline and uses no repository downloads.
             var manifest=Sample(); var installed=new Dictionary<string,Package>{[manifest.Id]=new(work,manifest)};
             Set(panel,"catalog",installed); Set(repository,"installed",installed);
             var mouse=Function<Mouse>("fixture_overlay_mouse");
             void Click(int x,int y) {mouse(x,y,-1);Draw();mouse(x,y,1);Draw();mouse(x,y,0);Draw();}
-            Click(120,122); Click(200,199);
+            Click(108,80); Click(188,157);
             foreach(var c in "照片") Function<Character>("fixture_overlay_ime_char")(c);
             Draw(); Draw();
             Check((string)Get(repository,"search")=="照片","native IME characters enter catalog search once");
             Screenshot("manager-ui-local-search.bmp");
-            toggle(); Check(Function<Number>("fixture_overlay_has_ime")()==0,"closing overlay restores original disabled IME context"); toggle(); Draw();
+            toggle(); Check(Function<Number>("fixture_overlay_has_ime")()==0,"closing manager leaves game IME disabled"); toggle(); Draw();
             Check(Function<Resize>("fixture_overlay_resize")(720,1280)==0,"portrait resize"); Draw();Draw();
             var picker=Get(panel,"picker");
             picker.GetType().GetMethod("Open")!.Invoke(picker,new object[]{"选择本地插件 ZIP 安装包",(Action<string>)(_=>{})});

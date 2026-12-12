@@ -9,6 +9,7 @@ public sealed record Manifest(string Id, string Name, int ApiVersion, string Ass
 {
     public string? ResourceUpdater { get; init; }
     public string? Author { get; init; }
+    public string? MinimumFrameworkVersion { get; init; }
     public string? Version { get; init; }
     public string? Description { get; init; }
     public string? RepositoryUrl { get; init; }
@@ -40,6 +41,17 @@ public static class Catalog
 {
     public const int ApiVersion = PluginApi.Current;
     public static bool Supports(int version) => PluginApi.Supports(version);
+    public static string FrameworkVersion { get; } = typeof(Catalog).Assembly.GetName().Version!.ToString(3);
+    public static string? CompatibilityError(int api, string? minimum)
+    {
+        if (!Supports(api)) return $"需要 API {api}，当前宿主 API {ApiVersion}。";
+        if (minimum == null) return null;
+        if (minimum.Length > 32 || !Version.TryParse(minimum, out var required) ||
+            required.Build < 0 || required.Revision >= 0 || required.ToString() != minimum)
+            return "minimumFrameworkVersion 必须使用主.次.补丁格式，例如 2.0.8。";
+        return required > Version.Parse(FrameworkVersion)
+            ? $"需要 RE 框架 {minimum} 或更新版本，当前为 {FrameworkVersion}。请先更新框架。" : null;
+    }
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private static readonly Regex IdPattern = new("^[a-z](?:[a-z0-9.-]*[a-z0-9-])?$", RegexOptions.CultureInvariant);
 
@@ -64,7 +76,7 @@ public static class Catalog
             m.Assembly.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
             !m.Assembly.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("插件清单缺少有效的 ID、名称、程序集或入口。");
-        if (!Supports(m.ApiVersion)) throw new InvalidDataException($"仅支持当前 API {ApiVersion}。");
+        if (CompatibilityError(m.ApiVersion, m.MinimumFrameworkVersion) is { } reason) throw new InvalidDataException(reason);
         if (string.IsNullOrWhiteSpace(m.Author) || string.IsNullOrWhiteSpace(m.Description) ||
             m.Version == null || !Regex.IsMatch(m.Version, @"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"))
             throw new InvalidDataException("API 2 清单需要 author、description 与 version（例如 1.0.0）。");

@@ -12,10 +12,24 @@ public class SchemaSettingsUi : IPluginSettingsUi
     private JsonObject values = new();
     private bool open;
     private int preset = -1;
+    private sealed record Section(PluginSetting[] Fields, PluginPreset[] Presets, string[] Names);
+    private Section general = null!, resources = null!;
+    private readonly Dictionary<string,JsonNode> defaults = new();
     public virtual void Initialize(ISettingsUiContext context)
     {
         Context = context;
         values = context.Settings.ValueKind == JsonValueKind.Object ? JsonNode.Parse(context.Settings.GetRawText())!.AsObject() : new();
+        defaults.Clear();
+        foreach(var field in context.Fields) defaults[field.Key]=JsonNode.Parse(field.Default.GetRawText())!;
+        Section Prepare(bool resource)
+        {
+            var fields=context.Fields.Where(f=>(f.Section=="resources")==resource).ToArray();
+            var keys=fields.Select(f=>f.Key).ToHashSet();
+            var presets=context.Presets.Where(p=>p.Values.EnumerateObject().All(v=>keys.Contains(v.Name))).ToArray();
+            return new(fields,presets,presets.Select(p=>p.Name).ToArray());
+        }
+        general=Prepare(false);
+        resources=Prepare(true);
         context.UiBuilder.OpenConfigUi += Open;
         context.UiBuilder.Draw += Draw;
     }
@@ -31,11 +45,11 @@ public class SchemaSettingsUi : IPluginSettingsUi
     };
     public virtual void Draw()
     {
-        DrawSection(Context.Fields.Where(f => f.Section != "resources").ToArray());
+        DrawSection(general);
     }
     public virtual void DrawResourceSettings()
     {
-        DrawSection(Context.Fields.Where(f => f.Section == "resources").ToArray());
+        DrawSection(resources);
     }
     /// <summary>Save the edited settings from all sections through the manager's shared action.</summary>
     public void SaveSettings()
@@ -43,21 +57,20 @@ public class SchemaSettingsUi : IPluginSettingsUi
         var keys = Context.Fields.Select(field => field.Key).ToHashSet();
         Context.SaveSettings(JsonSerializer.SerializeToElement(values.Where(pair => keys.Contains(pair.Key)).ToDictionary(pair => pair.Key, pair => pair.Value)));
     }
-    private void DrawSection(IReadOnlyList<PluginSetting> fields)
+    private void DrawSection(Section section)
     {
-        if (!open || fields.Count == 0) return;
-        var keys = fields.Select(f => f.Key).ToHashSet();
-        foreach (var field in fields)
+        if (!open || section.Fields.Length == 0) return;
+        foreach (var field in section.Fields)
         {
             ImGui.PushID(field.Key);
             try { DrawField(field); }
             catch (Exception error) { PluginUiText.Wrapped(field.Key + ": " + error.GetBaseException().Message); }
             finally { ImGui.PopID(); }
         }
-        var presets = Context.Presets.Where(p => p.Values.EnumerateObject().All(v => keys.Contains(v.Name))).ToArray();
+        var presets = section.Presets;
         if (presets.Length > 0)
         {
-            var names = presets.Select(p => p.Name).ToArray();
+            var names = section.Names;
             if (ImGui.Combo(L("预设", "Preset"), ref preset, names, names.Length))
             {
                 try
@@ -70,7 +83,7 @@ public class SchemaSettingsUi : IPluginSettingsUi
     }
     private void DrawField(PluginSetting field)
     {
-        var node = values[field.Key] ?? JsonNode.Parse(field.Default.GetRawText())!;
+        var node = values[field.Key] ?? defaults[field.Key];
         var label = field.DisplayLabel(Context.Language);
         ImGui.SetNextItemWidth(Math.Max(160, ImGui.GetContentRegionAvail().X * .52f));
         switch (field.Type)
@@ -89,7 +102,15 @@ public class SchemaSettingsUi : IPluginSettingsUi
                 break;
             case "string" when field.Choices != null:
                 var selected = Array.IndexOf(field.Choices, node.GetValue<string>());
-                if (ImGui.Combo(label, ref selected, field.Choices, field.Choices.Length)) values[field.Key] = field.Choices[selected];
+                if (ImGui.BeginCombo(label, selected < 0 ? "" : field.Choices[selected]))
+                {
+                    for (int i=0;i<field.Choices.Length;i++)
+                    {
+                        if (ImGui.Selectable(field.Choices[i], i==selected)) values[field.Key]=field.Choices[i];
+                        if (i==selected) ImGui.SetItemDefaultFocus();
+                    }
+                    ImGui.EndCombo();
+                }
                 break;
             case "string":
                 var text = node.GetValue<string>();

@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace Gkms.Sdk;
 
-/// <summary>Separate settings entry, instantiated in the in-game panel without starting the game plugin.</summary>
+/// <summary>Separate settings entry, instantiated in the manager window without starting the game plugin.</summary>
 public interface IPluginSettingsUi : IDisposable
 {
     void Initialize(ISettingsUiContext context);

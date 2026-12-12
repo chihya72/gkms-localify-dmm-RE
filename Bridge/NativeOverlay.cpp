@@ -1,5 +1,4 @@
-// Dear ImGui draw-data renderer and Win32 input for the game's existing DX11 swap chain.
-// No GUI toolkit, extra visible window, or game launch is used.
+// Dedicated Win32 manager and DX11 renderer. No Unity swap chain or render callbacks.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -10,11 +9,9 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <atomic>
-#include <mutex>
 #include <vector>
 #include <algorithm>
 #include <iterator>
-#include "MinHook.h"
 using Microsoft::WRL::ComPtr;
 #define OVERLAY_API extern "C" __declspec(dllexport)
 
@@ -24,25 +21,20 @@ struct OverlayList { const void* vertices; int vertexCount; const void* indices;
 struct OverlayDraw { float x,y,width,height,scaleX,scaleY; int listCount; const OverlayList* lists; };
 using FrameCallback=int(__cdecl*)(int,int,float,float,int);
 namespace {
-using Present=HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*,UINT,UINT);
-using Resize=HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*,UINT,UINT,UINT,DXGI_FORMAT,UINT);
-Present presentOriginal{}; Resize resizeOriginal{};
-void* presentTarget{}; void* resizeTarget{};
-std::atomic<FrameCallback> frameCallback{};
-std::atomic<bool> visible{false};
-std::atomic<bool> captureMouse{false},captureKeyboard{false};
-std::recursive_mutex renderMutex;
-std::mutex inputMutex;
+FrameCallback frameCallback{};
+std::atomic<bool> visible{};
+std::atomic<HWND> panelWindow{},gameWindow{};
+HWND testWindow{};
+HHOOK shortcutHook{};
+constexpr UINT toggleMessage=WM_APP+157, stopMessage=WM_APP+158;
+constexpr wchar_t panelClass[]=L"GkmsLocalifyRE.Settings";
 std::vector<OverlayInput> inputs;
-// Preserve the owner of each press through its release, including drags across the panel edge.
-int mouseOwners[5]{},keyOwners[256]{};
-std::atomic<HWND> gameWindow{}; HWND testWindow{}; std::atomic<WNDPROC> previousProc{};
-IDXGISwapChain* currentChain{};
+ComPtr<IDXGISwapChain> currentChain;
 ComPtr<ID3D11Device> device;
-ComPtr<ID3D11DeviceContext> immediate,deferred;
+ComPtr<ID3D11DeviceContext> immediate;
 ComPtr<ID3D11RenderTargetView> target;
 ComPtr<ID3D11VertexShader> vertexShader;
-ComPtr<ID3D11PixelShader> pixelShader;
+ComPtr<ID3D11PixelShader> pixelShader,fontShader;
 ComPtr<ID3D11InputLayout> layout;
 ComPtr<ID3D11Buffer> vertices,indices,constants;
 ComPtr<ID3D11SamplerState> sampler;
@@ -52,157 +44,171 @@ ComPtr<ID3D11RasterizerState> raster;
 ComPtr<ID3D11ShaderResourceView> font;
 int vertexCapacity{},indexCapacity{},generation{};
 LARGE_INTEGER frequency{},lastFrame{};
-RECT oldClip{}; bool hadClip{};
-const UINT imeStateMessage=RegisterWindowMessageW(L"GkmsLocalifyRE.OverlayImeState");
-HIMC previousIme{}; bool imeAttached{};
-// Association and restoration must run on the window's own message thread.
-void UpdateIme(HWND window,bool active) {
-    if(active==imeAttached) return;
-    if(active) {
-        previousIme=ImmGetContext(window);
-        if(previousIme) ImmReleaseContext(window,previousIme);
-        // ImmAssociateContextEx can synchronously re-enter WindowProc.
-        imeAttached=true;
-        ImmAssociateContextEx(window,nullptr,IACE_DEFAULT);
-    } else {
-        auto current=ImmGetContext(window);
-        if(current) { ImmNotifyIME(current,NI_COMPOSITIONSTR,CPS_CANCEL,0); ImmReleaseContext(window,current); }
-        ImmAssociateContext(window,previousIme); previousIme=nullptr; imeAttached=false;
-    }
-}
-void SetVisible(bool value) {
-    std::lock_guard<std::mutex> lock(inputMutex);
-    if(visible.exchange(value)==value) return;
-    captureMouse=false; captureKeyboard=false;
-    std::fill(std::begin(mouseOwners),std::end(mouseOwners),0);
-    std::fill(std::begin(keyOwners),std::end(keyOwners),0);
-    if(value) { hadClip=GetClipCursor(&oldClip)!=0; ClipCursor(nullptr); }
-    else if(hadClip && gameWindow && GetForegroundWindow()==gameWindow) { ClipCursor(&oldClip); hadClip=false; }
-    inputs.clear(); inputs.push_back({static_cast<UINT>(value?WM_SETFOCUS:WM_KILLFOCUS),0,0});
-    if(gameWindow) PostMessageW(gameWindow,imeStateMessage,0,0);
-}
-bool InputMessage(UINT message) {
-    return (message>=WM_MOUSEFIRST && message<=WM_MOUSELAST) || (message>=WM_KEYFIRST && message<=WM_KEYLAST) || message==WM_INPUT;
-}
-bool CaptureMessage(UINT message,WPARAM wparam,LPARAM lparam) {
-    std::lock_guard<std::mutex> lock(inputMutex);
-    bool mouse=captureMouse.load(),keyboard=captureKeyboard.load();
-    int button=-1; bool down=false,up=false;
-    switch(message) {
-        case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: button=0; down=true; break;
-        case WM_LBUTTONUP: button=0; up=true; break;
-        case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: button=1; down=true; break;
-        case WM_RBUTTONUP: button=1; up=true; break;
-        case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: button=2; down=true; break;
-        case WM_MBUTTONUP: button=2; up=true; break;
-        case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: button=GET_XBUTTON_WPARAM(wparam)==XBUTTON1?3:4; down=true; break;
-        case WM_XBUTTONUP: button=GET_XBUTTON_WPARAM(wparam)==XBUTTON1?3:4; up=true; break;
-    }
-    if(button>=0) {
-        if(down) mouseOwners[button]=mouse?1:2;
-        bool owned=mouseOwners[button]?mouseOwners[button]==1:mouse;
-        if(up) mouseOwners[button]=0;
-        return owned;
-    }
-    bool draggingUi=std::any_of(std::begin(mouseOwners),std::end(mouseOwners),[](int owner){return owner==1;});
-    bool draggingGame=std::any_of(std::begin(mouseOwners),std::end(mouseOwners),[](int owner){return owner==2;});
-    if(draggingUi || draggingGame) mouse=draggingUi;
-    if(message>=WM_MOUSEFIRST && message<=WM_MOUSELAST) return mouse;
-    if(message==WM_INPUT) {
-        RAWINPUTHEADER header{}; UINT size=sizeof(header);
-        if(GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam),RID_HEADER,&header,&size,sizeof(header))==sizeof(header))
-            return header.dwType==RIM_TYPEMOUSE?mouse:header.dwType==RIM_TYPEKEYBOARD?keyboard:false;
-        return false;
-    }
-    if((message==WM_KEYDOWN || message==WM_SYSKEYDOWN || message==WM_KEYUP || message==WM_SYSKEYUP) && wparam<256) {
-        bool released=message==WM_KEYUP || message==WM_SYSKEYUP;
-        if(!released && !keyOwners[wparam]) keyOwners[wparam]=keyboard?1:2;
-        bool owned=keyOwners[wparam]?keyOwners[wparam]==1:keyboard;
-        if(released) keyOwners[wparam]=0;
-        return owned;
-    }
-    return keyboard;
-}
-LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wparam,LPARAM lparam) {
-    if(message==imeStateMessage) { UpdateIme(window,visible.load()); return 0; }
-    if(message==WM_KEYDOWN && wparam=='U' && !(lparam&(1LL<<30)) && (GetKeyState(VK_CONTROL)&0x8000)) {
-        SetVisible(!visible.load());
-        UpdateIme(window,visible.load());
-        if(visible && previousProc) {
-            CallWindowProcW(previousProc,window,WM_KEYUP,VK_CONTROL,0);
-            CallWindowProcW(previousProc,window,WM_KEYUP,'U',0);
+bool sizing{},rendering{},stopping{};
+UINT bufferWidth{},bufferHeight{};
+bool RenderFrame();
+
+// Observe only messages removed from this process's Unity window queue.
+// Never replace Unity's WndProc or reserve a system-wide shortcut.
+LRESULT CALLBACK GameMessages(int code,WPARAM mode,LPARAM data) {
+    if(code==HC_ACTION && mode==PM_REMOVE) {
+        auto& msg=*reinterpret_cast<MSG*>(data);
+        if(msg.message==WM_KEYDOWN && msg.wParam=='U' && msg.hwnd==gameWindow &&
+           (GetKeyState(VK_CONTROL)&0x8000)) {
+            if(auto panel=panelWindow.load(); panel && !(msg.lParam&(1LL<<30))) PostMessageW(panel,toggleMessage,2,0);
+            msg.message=WM_NULL;
         }
+    }
+    return CallNextHookEx(nullptr,code,mode,data);
+}
+BOOL CALLBACK FindUnity(HWND w,LPARAM data) {
+    DWORD pid{};
+    GetWindowThreadProcessId(w,&pid);
+    if(pid==GetCurrentProcessId()) {
+        wchar_t name[64]{}; GetClassNameW(w,name,64);
+        if(wcscmp(name,L"UnityWndClass")==0) {
+            *reinterpret_cast<HWND*>(data)=w;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+void BindShortcut() {
+    DWORD currentPid{};
+    if(shortcutHook && GetWindowThreadProcessId(gameWindow,&currentPid) && currentPid==GetCurrentProcessId()) return;
+    if(shortcutHook) { UnhookWindowsHookEx(shortcutHook); shortcutHook=nullptr; }
+    HWND w=testWindow;
+    if(!w) EnumWindows(FindUnity,reinterpret_cast<LPARAM>(&w));
+    gameWindow=w;
+    DWORD pid{};
+    DWORD thread=w?GetWindowThreadProcessId(w,&pid):0;
+    if(thread && pid==GetCurrentProcessId())
+        shortcutHook=SetWindowsHookExW(WH_GETMESSAGE,GameMessages,nullptr,thread);
+}
+void SetVisible(bool show) {
+    HWND w=panelWindow;
+    if(visible.exchange(show)!=show) {
+        lastFrame={};
+        inputs.clear();
+        // A release may have occurred while hidden or in the other window.
+        inputs.push_back({WM_KILLFOCUS,0,0});
+        if(show) inputs.push_back({WM_SETFOCUS,0,0});
+    }
+    if(!show && GetCapture()==w) ReleaseCapture();
+#ifdef GKMS_HIDDEN_FIXTURE
+    return;
+#else
+    if(show) {
+        ShowWindow(w,IsIconic(w)?SW_RESTORE:SW_SHOW);
+        SetForegroundWindow(w);
+    } else {
+        bool focused=GetForegroundWindow()==w;
+        ShowWindow(w,SW_HIDE);
+        if(focused && IsWindow(gameWindow)) SetForegroundWindow(gameWindow);
+    }
+#endif
+}
+void QueueInput(UINT msg,WPARAM wp,LPARAM lp) {
+    if(msg==WM_MOUSEMOVE && !inputs.empty() && inputs.back().message==msg) inputs.pop_back();
+    if(inputs.size()>=4096) { inputs.clear(); inputs.push_back({WM_KILLFOCUS,0,0}); }
+    inputs.push_back({msg,wp,lp});
+}
+LRESULT CALLBACK PanelProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
+    switch(msg) {
+    case stopMessage: stopping=true; return 0;
+    case toggleMessage: SetVisible(wp==2?(!visible || IsIconic(w)):wp!=0); return 0;
+    case WM_CLOSE: SetVisible(false); return 0;
+    case WM_SYSCOMMAND:
+        if((wp&0xfff0)==SC_KEYMENU && lp==0) return 0;
+        break;
+    case WM_DESTROY: stopping=true; return 0;
+    case WM_GETMINMAXINFO: {
+        auto limits=reinterpret_cast<MINMAXINFO*>(lp);
+        UINT dpi=GetDpiForWindow(w);
+        limits->ptMinTrackSize={MulDiv(620,dpi,96),MulDiv(440,dpi,96)};
         return 0;
     }
-    if(message==WM_KILLFOCUS || message==WM_SETFOCUS) {
-        std::lock_guard<std::mutex> lock(inputMutex); inputs.push_back({message,wparam,lparam});
-        if(message==WM_KILLFOCUS) {
-            std::fill(std::begin(mouseOwners),std::end(mouseOwners),0);
-            std::fill(std::begin(keyOwners),std::end(keyOwners),0);
-        }
+    case WM_DPICHANGED: {
+        auto r=reinterpret_cast<RECT*>(lp);
+        SetWindowPos(w,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
+        return 0;
     }
-    if(visible) {
-        UpdateIme(window,true);
-        // Unity may suppress IME composition when no game text box has focus.
-        // Let the OS process composition/candidates; enqueue committed text once.
-        if(message==WM_IME_CHAR && captureKeyboard) {
-            std::lock_guard<std::mutex> lock(inputMutex);
-            if(inputs.size()<4096) inputs.push_back({WM_CHAR,wparam,lparam});
+    case WM_ENTERSIZEMOVE: sizing=true; return 0;
+    case WM_EXITSIZEMOVE:
+        sizing=false;
+        if(visible && !rendering) RenderFrame();
+        return 0;
+    case WM_SIZE:
+        // Windows runs a nested modal loop while the user drags the border.
+        if(sizing && visible && !rendering && wp!=SIZE_MINIMIZED) {
+            LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+            if(now.QuadPart-lastFrame.QuadPart>=frequency.QuadPart/60) RenderFrame();
+        }
+        return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_KEYDOWN:
+        if(wp=='U' && (GetKeyState(VK_CONTROL)&0x8000)) {
+            if(!(lp&(1LL<<30))) SetVisible(false);
             return 0;
         }
-        if(captureKeyboard && ((message>=WM_IME_STARTCOMPOSITION && message<=WM_IME_COMPOSITION) ||
-           (message>=WM_IME_SETCONTEXT && message<=WM_IME_KEYUP) || message==WM_INPUTLANGCHANGE))
-            return DefWindowProcW(window,message,wparam,lparam);
-        if(InputMessage(message) && message!=WM_INPUT) {
-            std::lock_guard<std::mutex> lock(inputMutex);
-            if(inputs.size()<4096) inputs.push_back({message,wparam,lparam});
-        }
-        if(message==WM_SETCURSOR && LOWORD(lparam)==HTCLIENT && captureMouse) { SetCursor(LoadCursorW(nullptr,MAKEINTRESOURCEW(32512))); return TRUE; }
-        if(InputMessage(message) && CaptureMessage(message,wparam,lparam))
-            return message==WM_INPUT?DefWindowProcW(window,message,wparam,lparam):0;
+        break;
+    case WM_IME_CHAR: QueueInput(WM_CHAR,wp,lp); return 0;
+    case WM_KILLFOCUS: case WM_SETFOCUS: QueueInput(msg,wp,lp); break;
+    case WM_CAPTURECHANGED:
+        if(lp) QueueInput(WM_KILLFOCUS,0,0);
+        break;
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+        if(!testWindow) SetCapture(w);
+        break;
+    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_XBUTTONUP:
+        if(!(wp&(MK_LBUTTON|MK_RBUTTON|MK_MBUTTON|MK_XBUTTON1|MK_XBUTTON2)) && GetCapture()==w) ReleaseCapture();
+        break;
     }
-    return previousProc?CallWindowProcW(previousProc,window,message,wparam,lparam):DefWindowProcW(window,message,wparam,lparam);
-}
-void BindWindow(HWND window) {
-    if(gameWindow==window) return;
-    if(gameWindow && IsWindow(gameWindow)) {
-        // A window replacement is rare; restore before detaching its procedure.
-        auto wasVisible=visible.exchange(false); SendMessageW(gameWindow,imeStateMessage,0,0); visible=wasVisible;
-    }
-    if(gameWindow && IsWindow(gameWindow) && reinterpret_cast<WNDPROC>(GetWindowLongPtrW(gameWindow,GWLP_WNDPROC))==WindowProc)
-        SetWindowLongPtrW(gameWindow,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(previousProc.load()));
-    gameWindow=window;
-    previousProc=reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window,GWLP_WNDPROC));
-    auto old=SetWindowLongPtrW(window,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(WindowProc));
-    if(old) previousProc=reinterpret_cast<WNDPROC>(old);
-}
-bool IsGameWindow(HWND window) {
-    if(testWindow) return window==testWindow;
-    wchar_t name[64]{}; GetClassNameW(window,name,64);
-    DWORD process{}; GetWindowThreadProcessId(window,&process);
-    return process==GetCurrentProcessId() && wcscmp(name,L"UnityWndClass")==0;
+    if((msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) || (msg>=WM_KEYFIRST && msg<=WM_KEYLAST))
+        QueueInput(msg,wp,lp);
+    return DefWindowProcW(w,msg,wp,lp);
 }
 void ResetDevice() {
+    if(immediate) immediate->ClearState();
     target.Reset(); font.Reset(); vertices.Reset(); indices.Reset(); constants.Reset();
-    layout.Reset(); vertexShader.Reset(); pixelShader.Reset(); sampler.Reset(); blend.Reset(); depth.Reset(); raster.Reset();
-    deferred.Reset(); immediate.Reset(); device.Reset(); currentChain=nullptr; vertexCapacity=indexCapacity=0;
+    layout.Reset(); vertexShader.Reset(); pixelShader.Reset(); fontShader.Reset(); sampler.Reset(); blend.Reset(); depth.Reset(); raster.Reset();
+    currentChain.Reset(); immediate.Reset(); device.Reset(); vertexCapacity=indexCapacity=0;
+    bufferWidth=bufferHeight=0;
 }
-bool Initialize(IDXGISwapChain* chain) {
-    DXGI_SWAP_CHAIN_DESC desc{};
-    if(FAILED(chain->GetDesc(&desc)) || !IsGameWindow(desc.OutputWindow)) return false;
-    BindWindow(desc.OutputWindow);
-    if(currentChain==chain && device) return true;
-    ResetDevice();
-    if(FAILED(chain->GetDevice(IID_PPV_ARGS(&device)))) return false;
-    device->GetImmediateContext(&immediate);
-    if(FAILED(device->CreateDeferredContext(0,&deferred))) { ResetDevice(); return false; }
+bool Initialize(UINT width,UINT height) {
+    // Resolve the system implementation even when the game uses a DX11 proxy.
+    static auto library=[]() -> HMODULE {
+        wchar_t system[MAX_PATH]{};
+        auto length=GetSystemDirectoryW(system,MAX_PATH);
+        if(!length || length+12>=MAX_PATH) return nullptr;
+        wcscat_s(system,L"\\d3d11.dll");
+        return LoadLibraryExW(system,nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }();
+    static auto create=library?reinterpret_cast<decltype(&D3D11CreateDeviceAndSwapChain)>(GetProcAddress(library,"D3D11CreateDeviceAndSwapChain")):nullptr;
+    if(!create) return false;
+    DXGI_SWAP_CHAIN_DESC dsc{};
+    dsc.BufferDesc.Width=width; dsc.BufferDesc.Height=height;
+    dsc.BufferCount=1; dsc.BufferDesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    dsc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT; dsc.OutputWindow=panelWindow;
+    dsc.SampleDesc.Count=1; dsc.Windowed=TRUE; dsc.SwapEffect=DXGI_SWAP_EFFECT_SEQUENTIAL;
+    for(auto driver:{D3D_DRIVER_TYPE_HARDWARE,D3D_DRIVER_TYPE_WARP}) {
+        if(SUCCEEDED(create(nullptr,driver,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dsc,&currentChain,&device,nullptr,&immediate))) break;
+        ResetDevice();
+    }
+    if(!currentChain) return false;
+    ComPtr<IDXGIFactory> factory;
+    if(SUCCEEDED(currentChain->GetParent(IID_PPV_ARGS(&factory))))
+        factory->MakeWindowAssociation(panelWindow,DXGI_MWA_NO_ALT_ENTER);
+    bufferWidth=width; bufferHeight=height;
     // Positions are pixel coordinates; the constant buffer maps them to clip space.
     const char* vs="cbuffer Transform:register(b0){float4 transform;} struct V{float2 pos:POSITION;float2 uv:TEXCOORD0;float4 col:COLOR0;}; struct P{float4 pos:SV_POSITION;float2 uv:TEXCOORD0;float4 col:COLOR0;}; P main(V v){P p;p.pos=float4(v.pos*transform.xy+transform.zw,0,1);p.uv=v.uv;p.col=v.col;return p;}";
-    const char* ps="Texture2D tex:register(t0);SamplerState samp:register(s0);struct P{float4 pos:SV_POSITION;float2 uv:TEXCOORD0;float4 col:COLOR0;};float4 main(P p):SV_TARGET{return p.col*tex.Sample(samp,p.uv);}";
-    ComPtr<ID3DBlob> vertexCode,pixelCode,error;
+    const char* ps="Texture2D tex:register(t0);SamplerState samp:register(s0);struct P{float4 pos:SV_POSITION;float2 uv:TEXCOORD0;float4 col:COLOR0;};float4 main(P p):SV_TARGET{return p.col*tex.Sample(samp,p.uv);} float4 glyph(P p):SV_TARGET{return float4(p.col.rgb,p.col.a*tex.Sample(samp,p.uv).r);}";
+    ComPtr<ID3DBlob> vertexCode,pixelCode,fontCode,error;
     if(FAILED(D3DCompile(vs,strlen(vs),nullptr,nullptr,nullptr,"main","vs_4_0",0,0,&vertexCode,&error)) ||
+       FAILED(D3DCompile(ps,strlen(ps),nullptr,nullptr,nullptr,"glyph","ps_4_0",0,0,&fontCode,&error)) ||
        FAILED(D3DCompile(ps,strlen(ps),nullptr,nullptr,nullptr,"main","ps_4_0",0,0,&pixelCode,&error))) { ResetDevice(); return false; }
     if(FAILED(device->CreateVertexShader(vertexCode->GetBufferPointer(),vertexCode->GetBufferSize(),nullptr,&vertexShader)) ||
+       FAILED(device->CreatePixelShader(fontCode->GetBufferPointer(),fontCode->GetBufferSize(),nullptr,&fontShader)) ||
        FAILED(device->CreatePixelShader(pixelCode->GetBufferPointer(),pixelCode->GetBufferSize(),nullptr,&pixelShader))) { ResetDevice(); return false; }
     D3D11_INPUT_ELEMENT_DESC elements[]={
         {"POSITION",0,DXGI_FORMAT_R32G32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},
@@ -216,33 +222,35 @@ bool Initialize(IDXGISwapChain* chain) {
     if(FAILED(device->CreateInputLayout(elements,3,vertexCode->GetBufferPointer(),vertexCode->GetBufferSize(),&layout)) ||
        FAILED(device->CreateBuffer(&buffer,nullptr,&constants)) || FAILED(device->CreateSamplerState(&s,&sampler)) ||
        FAILED(device->CreateBlendState(&b,&blend)) || FAILED(device->CreateDepthStencilState(&d,&depth)) || FAILED(device->CreateRasterizerState(&r,&raster))) { ResetDevice(); return false; }
-    currentChain=chain; ++generation; return true;
+    ++generation; return true;
 }
-HRESULT STDMETHODCALLTYPE OnPresent(IDXGISwapChain* chain,UINT sync,UINT flags) {
-    static thread_local bool nested=false;
-    if(!nested && !(flags&DXGI_PRESENT_TEST) && frameCallback.load()) {
-        nested=true;
-        {
-            std::lock_guard<std::recursive_mutex> lock(renderMutex);
-            if(Initialize(chain) && visible) {
-                RECT rect{}; GetClientRect(gameWindow,&rect);
-                LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
-                float delta=lastFrame.QuadPart?static_cast<float>(double(now.QuadPart-lastFrame.QuadPart)/frequency.QuadPart):1.f/60;
-                lastFrame=now;
-                auto callback=frameCallback.load();
-                if(callback && !callback(rect.right,rect.bottom,GetDpiForWindow(gameWindow)/96.f,std::clamp(delta,.001f,.1f),generation)) SetVisible(false);
-            }
-        }
-        nested=false;
+bool RenderFrame() {
+    HWND w=panelWindow;
+    RECT rect{};
+    if(!visible || IsIconic(w) || !GetClientRect(w,&rect) || rect.right<=0 || rect.bottom<=0) return true;
+    rendering=true;
+    struct Done { ~Done() {rendering=false;} } done;
+    UINT width=rect.right,height=rect.bottom;
+    if(!currentChain && !Initialize(width,height)) {
+        frameCallback(-1,0,1,0,generation);
+        SetVisible(false); return false;
     }
-    auto result=presentOriginal(chain,sync,flags);
-    if(result==DXGI_ERROR_DEVICE_REMOVED || result==DXGI_ERROR_DEVICE_RESET) { std::lock_guard<std::recursive_mutex> lock(renderMutex); ResetDevice(); }
-    return result;
-}
-HRESULT STDMETHODCALLTYPE OnResize(IDXGISwapChain* chain,UINT count,UINT width,UINT height,DXGI_FORMAT format,UINT flags) {
-    std::lock_guard<std::recursive_mutex> lock(renderMutex);
-    if(chain==currentChain) { target.Reset(); if(deferred) { deferred->ClearState(); ComPtr<ID3D11CommandList> discarded; deferred->FinishCommandList(FALSE,&discarded); } }
-    return resizeOriginal(chain,count,width,height,format,flags);
+    if(bufferWidth!=width || bufferHeight!=height) {
+        immediate->OMSetRenderTargets(0,nullptr,nullptr);
+        target.Reset();
+        if(FAILED(currentChain->ResizeBuffers(0,width,height,DXGI_FORMAT_UNKNOWN,0))) {
+            ResetDevice(); return false;
+        }
+        bufferWidth=width; bufferHeight=height;
+    }
+    LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+    float delta=lastFrame.QuadPart?static_cast<float>(double(now.QuadPart-lastFrame.QuadPart)/frequency.QuadPart):1.f/60;
+    lastFrame=now;
+    if(!frameCallback(width,height,GetDpiForWindow(w)/96.f,std::clamp(delta,.001f,.1f),generation)) {
+        ResetDevice(); SetVisible(false); return false;
+    }
+    if(FAILED(currentChain->Present(0,0))) { ResetDevice(); return false; }
+    return true;
 }
 bool Grow(ComPtr<ID3D11Buffer>& buffer,int& capacity,int count,UINT stride,UINT bind) {
     if(buffer && capacity>=count) return true;
@@ -251,7 +259,7 @@ bool Grow(ComPtr<ID3D11Buffer>& buffer,int& capacity,int count,UINT stride,UINT 
     return SUCCEEDED(device->CreateBuffer(&d,nullptr,&buffer));
 }
 void Setup(const OverlayDraw& draw) {
-    auto ctx=deferred.Get(); UINT stride=20,offset=0;
+    auto ctx=immediate.Get(); UINT stride=20,offset=0;
     D3D11_VIEWPORT vp{0,0,draw.width*draw.scaleX,draw.height*draw.scaleY,0,1}; ctx->RSSetViewports(1,&vp);
     auto rt=target.Get(); ctx->OMSetRenderTargets(1,&rt,nullptr);
     ctx->IASetInputLayout(layout.Get()); auto vb=vertices.Get(); ctx->IASetVertexBuffers(0,1,&vb,&stride,&offset);
@@ -263,66 +271,90 @@ void Setup(const OverlayDraw& draw) {
 }
 }
 OVERLAY_API int GkmsOverlayStart(FrameCallback callback,HWND explicitWindow) {
-    std::lock_guard<std::recursive_mutex> lock(renderMutex);
-    testWindow=explicitWindow;
-    if(presentOriginal) { frameCallback=callback; return 0; }
+    if(panelWindow || !callback) return 1;
     QueryPerformanceFrequency(&frequency);
-    // A hidden helper swap chain supplies DXGI implementation addresses. It is
-    // destroyed immediately; only the Unity swap chain is selected for drawing.
-    auto window=CreateWindowExW(0,L"STATIC",L"Gkms DX11 discovery",WS_POPUP,0,0,32,32,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
-    if(!window) return 1;
-    wchar_t system[MAX_PATH]{}; GetSystemDirectoryW(system,MAX_PATH);
-    wcscat_s(system,L"\\d3d11.dll"); auto library=LoadLibraryExW(system,nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-    auto create=library?reinterpret_cast<decltype(&D3D11CreateDeviceAndSwapChain)>(GetProcAddress(library,"D3D11CreateDeviceAndSwapChain")):nullptr;
-    DXGI_SWAP_CHAIN_DESC d{}; d.BufferCount=1; d.BufferDesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM; d.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT; d.OutputWindow=window; d.SampleDesc.Count=1; d.Windowed=TRUE; d.SwapEffect=DXGI_SWAP_EFFECT_DISCARD;
-    ComPtr<IDXGISwapChain> chain; ComPtr<ID3D11Device> dummyDevice; ComPtr<ID3D11DeviceContext> dummyContext;
-    auto result=create?create(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&d,&chain,&dummyDevice,nullptr,&dummyContext):E_FAIL;
-    if(FAILED(result) && create) result=create(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&d,&chain,&dummyDevice,nullptr,&dummyContext);
-    if(FAILED(result)) { DestroyWindow(window); return 2; }
-    auto table=*reinterpret_cast<void***>(chain.Get()); presentTarget=table[8]; resizeTarget=table[13];
-    auto initialized=MH_Initialize();
-    bool ok=initialized==MH_OK || initialized==MH_ERROR_ALREADY_INITIALIZED;
-    ok=ok && MH_CreateHook(presentTarget,reinterpret_cast<void*>(OnPresent),reinterpret_cast<void**>(&presentOriginal))==MH_OK;
-    ok=ok && MH_CreateHook(resizeTarget,reinterpret_cast<void*>(OnResize),reinterpret_cast<void**>(&resizeOriginal))==MH_OK;
-    if(ok) ok=MH_EnableHook(resizeTarget)==MH_OK && MH_EnableHook(presentTarget)==MH_OK;
-    chain.Reset(); dummyContext.Reset(); dummyDevice.Reset(); DestroyWindow(window);
-    if(!ok) { MH_DisableHook(presentTarget); MH_DisableHook(resizeTarget); MH_RemoveHook(presentTarget); MH_RemoveHook(resizeTarget); presentOriginal=nullptr; resizeOriginal=nullptr; return 3; }
-    frameCallback=callback; return 0;
+    testWindow=explicitWindow;
+    stopping=false;
+    if(!testWindow) SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    WNDCLASSW cls{};
+    cls.lpfnWndProc=PanelProc; cls.hInstance=GetModuleHandleW(nullptr);
+    cls.lpszClassName=panelClass; cls.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
+    if(!RegisterClassW(&cls)) return 2;
+    BindShortcut();
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(gameWindow,MONITOR_DEFAULTTOPRIMARY),&monitor);
+    auto area=monitor.rcWork;
+    int dpi=gameWindow?GetDpiForWindow(gameWindow):96;
+    int width=std::min<int>(area.right-area.left,MulDiv(1160,dpi,96));
+    int height=std::min<int>(area.bottom-area.top,MulDiv(840,dpi,96));
+    panelWindow=CreateWindowExW(WS_EX_APPWINDOW,panelClass,L"Gakumas Localify RE",WS_OVERLAPPEDWINDOW,
+        area.left+(area.right-area.left-width)/2,area.top+(area.bottom-area.top-height)/2,
+        width,height,nullptr,nullptr,cls.hInstance,nullptr);
+    if(!panelWindow) {
+        if(shortcutHook) { UnhookWindowsHookEx(shortcutHook); shortcutHook=nullptr; }
+        UnregisterClassW(panelClass,cls.hInstance);
+        return 3;
+    }
+    frameCallback=callback;
+    return 0;
 }
-OVERLAY_API void GkmsOverlaySetOpen(int value) { SetVisible(value!=0); }
+OVERLAY_API void GkmsOverlayLoop() {
+    ULONGLONG nextFrame=0,nextBind=0;
+    while(!stopping) {
+        MSG msg{};
+        for(int i=0;i<128 && PeekMessageW(&msg,nullptr,0,0,PM_REMOVE);++i) {
+            if(msg.message==WM_QUIT) { stopping=true; break; }
+            TranslateMessage(&msg); DispatchMessageW(&msg);
+        }
+        if(stopping) break;
+        auto now=GetTickCount64();
+        if(now>=nextBind) { BindShortcut(); nextBind=now+1000; }
+        if(visible && !IsIconic(panelWindow)) {
+            if(now>=nextFrame) {
+                bool ok=RenderFrame();
+                nextFrame=now+(!ok?500:GetForegroundWindow()==panelWindow?16:100);
+            }
+        } else nextFrame=0;
+        auto due=nextFrame?std::min(nextBind,nextFrame):nextBind;
+        now=GetTickCount64();
+        if(due>now) MsgWaitForMultipleObjectsEx(0,nullptr,static_cast<DWORD>(due-now),QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+    }
+}
+OVERLAY_API void GkmsOverlaySetOpen(int value) {
+    if(auto w=panelWindow.load()) PostMessageW(w,toggleMessage,value!=0,0);
+}
 OVERLAY_API int GkmsOverlayIsOpen() { return visible?1:0; }
-OVERLAY_API void GkmsOverlaySetInputCapture(int mouse,int keyboard) { captureMouse=mouse!=0; captureKeyboard=keyboard!=0; }
-OVERLAY_API int GkmsOverlayCapturesInput() { return visible && (captureMouse || captureKeyboard)?1:0; }
-OVERLAY_API HWND GkmsOverlayWindow() { return gameWindow; }
+OVERLAY_API int GkmsOverlayCapturesInput() { return visible && GetForegroundWindow()==panelWindow?1:0; }
+OVERLAY_API HWND GkmsOverlayWindow() { return panelWindow; }
 OVERLAY_API int GkmsOverlayReadInput(OverlayInput* destination,int capacity) {
-    std::lock_guard<std::mutex> lock(inputMutex);
     int count=std::min(capacity,static_cast<int>(inputs.size()));
     std::copy_n(inputs.begin(),count,destination); inputs.erase(inputs.begin(),inputs.begin()+count); return count;
 }
-OVERLAY_API void* GkmsOverlayFont(const void* rgba,int width,int height) {
-    if(!device || !rgba || width<=0 || height<=0) return nullptr;
+OVERLAY_API void* GkmsOverlayFontAlpha(const void* alpha,int width,int height) {
+    if(!device || !alpha || width<=0 || height<=0) return nullptr;
     font.Reset(); ComPtr<ID3D11Texture2D> texture;
-    D3D11_TEXTURE2D_DESC d{}; d.Width=width; d.Height=height; d.MipLevels=d.ArraySize=1; d.Format=DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count=1; d.Usage=D3D11_USAGE_IMMUTABLE; d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA data{rgba,static_cast<UINT>(width*4),0};
+    D3D11_TEXTURE2D_DESC d{}; d.Width=width; d.Height=height; d.MipLevels=d.ArraySize=1; d.Format=DXGI_FORMAT_R8_UNORM; d.SampleDesc.Count=1; d.Usage=D3D11_USAGE_IMMUTABLE; d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA data{alpha,static_cast<UINT>(width),0};
     if(FAILED(device->CreateTexture2D(&d,&data,&texture)) || FAILED(device->CreateShaderResourceView(texture.Get(),nullptr,&font))) return nullptr;
     return font.Get();
 }
 OVERLAY_API int GkmsOverlayRender(const OverlayDraw* draw) {
     if(!draw || !device || !currentChain || draw->width<=0 || draw->height<=0) return 0;
     if(!target) { ComPtr<ID3D11Texture2D> back; if(FAILED(currentChain->GetBuffer(0,IID_PPV_ARGS(&back))) || FAILED(device->CreateRenderTargetView(back.Get(),nullptr,&target))) return 1; }
+    const float clear[]={.06f,.06f,.06f,1.f}; immediate->ClearRenderTargetView(target.Get(),clear);
     int vcount=0,icount=0;
     for(int i=0;i<draw->listCount;i++) { vcount+=draw->lists[i].vertexCount; icount+=draw->lists[i].indexCount; }
     if(!vcount || !icount) return 0;
     if(!Grow(vertices,vertexCapacity,vcount,20,D3D11_BIND_VERTEX_BUFFER) || !Grow(indices,indexCapacity,icount,2,D3D11_BIND_INDEX_BUFFER)) return 2;
-    deferred->ClearState();
+    immediate->ClearState();
     D3D11_MAPPED_SUBRESOURCE v{},idx{},cb{};
-    if(FAILED(deferred->Map(vertices.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&v))) return 3;
-    if(FAILED(deferred->Map(indices.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&idx))) { deferred->Unmap(vertices.Get(),0); return 3; }
+    if(FAILED(immediate->Map(vertices.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&v))) return 3;
+    if(FAILED(immediate->Map(indices.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&idx))) { immediate->Unmap(vertices.Get(),0); return 3; }
     auto vp=static_cast<char*>(v.pData),ip=static_cast<char*>(idx.pData);
     for(int i=0;i<draw->listCount;i++) { auto& list=draw->lists[i]; memcpy(vp,list.vertices,list.vertexCount*20); memcpy(ip,list.indices,list.indexCount*2); vp+=list.vertexCount*20; ip+=list.indexCount*2; }
-    deferred->Unmap(vertices.Get(),0); deferred->Unmap(indices.Get(),0);
-    if(FAILED(deferred->Map(constants.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&cb))) return 3;
-    float transform[]={2/draw->width,-2/draw->height,-1-2*draw->x/draw->width,1+2*draw->y/draw->height}; memcpy(cb.pData,transform,sizeof(transform)); deferred->Unmap(constants.Get(),0);
+    immediate->Unmap(vertices.Get(),0); immediate->Unmap(indices.Get(),0);
+    if(FAILED(immediate->Map(constants.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&cb))) return 3;
+    float transform[]={2/draw->width,-2/draw->height,-1-2*draw->x/draw->width,1+2*draw->y/draw->height}; memcpy(cb.pData,transform,sizeof(transform)); immediate->Unmap(constants.Get(),0);
     Setup(*draw); int vertexBase=0,indexBase=0;
     for(int i=0;i<draw->listCount;i++) {
         auto& list=draw->lists[i];
@@ -331,22 +363,24 @@ OVERLAY_API int GkmsOverlayRender(const OverlayDraw* draw) {
             if(cmd.callback) { if(cmd.callback!=reinterpret_cast<void*>(-8)) reinterpret_cast<void(*)(void*,void*)>(cmd.callback)(cmd.list,cmd.command); Setup(*draw); continue; }
             D3D11_RECT clip{static_cast<LONG>((cmd.clip[0]-draw->x)*draw->scaleX),static_cast<LONG>((cmd.clip[1]-draw->y)*draw->scaleY),static_cast<LONG>((cmd.clip[2]-draw->x)*draw->scaleX),static_cast<LONG>((cmd.clip[3]-draw->y)*draw->scaleY)};
             if(clip.right<=clip.left || clip.bottom<=clip.top) continue;
-            auto texture=static_cast<ID3D11ShaderResourceView*>(cmd.texture); deferred->PSSetShaderResources(0,1,&texture); deferred->RSSetScissorRects(1,&clip);
-            deferred->DrawIndexed(cmd.count,cmd.index+indexBase,static_cast<INT>(cmd.vertex)+vertexBase);
+            auto texture=static_cast<ID3D11ShaderResourceView*>(cmd.texture);
+            immediate->PSSetShader(texture==font.Get()?fontShader.Get():pixelShader.Get(),nullptr,0);
+            immediate->PSSetShaderResources(0,1,&texture); immediate->RSSetScissorRects(1,&clip);
+            immediate->DrawIndexed(cmd.count,cmd.index+indexBase,static_cast<INT>(cmd.vertex)+vertexBase);
         }
         vertexBase+=list.vertexCount; indexBase+=list.indexCount;
     }
-    ComPtr<ID3D11CommandList> commands;
-    if(FAILED(deferred->FinishCommandList(FALSE,&commands))) return 4;
-    // TRUE restores every immediate-context state touched by the overlay, including
-    // render targets and shader bindings used by Unity and other graphics mods.
-    immediate->ExecuteCommandList(commands.Get(),TRUE); return 0;
+    return 0;
 }
 OVERLAY_API void GkmsOverlayStop() {
-    std::lock_guard<std::recursive_mutex> lock(renderMutex); frameCallback=nullptr; SetVisible(false);
-    if(gameWindow && IsWindow(gameWindow)) SendMessageW(gameWindow,imeStateMessage,0,0);
-    if(gameWindow && IsWindow(gameWindow) && reinterpret_cast<WNDPROC>(GetWindowLongPtrW(gameWindow,GWLP_WNDPROC))==WindowProc)
-        SetWindowLongPtrW(gameWindow,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(previousProc.load()));
-    gameWindow=nullptr; ResetDevice();
-    // Leave inert trampolines resident for a Present already returning on another thread.
+    auto w=panelWindow.load();
+    if(!w) return;
+    if(GetWindowThreadProcessId(w,nullptr)!=GetCurrentThreadId()) {
+        PostMessageW(w,stopMessage,0,0); return;
+    }
+    if(shortcutHook) { UnhookWindowsHookEx(shortcutHook); shortcutHook=nullptr; }
+    visible=false; frameCallback=nullptr;
+    ResetDevice();
+    DestroyWindow(w); UnregisterClassW(panelClass,GetModuleHandleW(nullptr));
+    inputs.clear(); panelWindow=nullptr; gameWindow=nullptr; testWindow=nullptr;
 }

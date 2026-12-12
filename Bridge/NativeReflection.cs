@@ -156,7 +156,7 @@ internal sealed class NativeParameter : ParameterInfo
 
 internal interface INativeMethod { NativeMethod Method {get;} }
 
-internal sealed unsafe class NativeMethod : MethodInfo, INativeMethod
+internal sealed unsafe class NativeMethod : MethodInfo, INativeMethod, INativeDeclaredMethod
 {
     internal readonly NativeType Owner;
     internal readonly nint Handle;
@@ -186,6 +186,13 @@ internal sealed unsafe class NativeMethod : MethodInfo, INativeMethod
     public override ParameterInfo[] GetParameters()=>parameters.Value.Cast<ParameterInfo>().ToArray();
     public override MethodImplAttributes GetMethodImplementationFlags()=>MethodImplAttributes.Native;
     public override MethodInfo GetBaseDefinition()=>this;
+    public bool SharesImplementation(MethodInfo other) => other is NativeMethod method && method.Code == Code;
+    public object? InvokeDeclared(object instance, params object?[] arguments)
+    {
+        if (IsStatic || IsAbstract || ContainsGenericParameters || Code == 0 || !Owner.IsInstanceOfType(instance))
+            throw new TargetException($"Cannot call {Owner.FullName}.{Name} on this instance.");
+        return Runtime.Invoke(Handle, instance, arguments, parameters.Value, dispatchVirtual: false);
+    }
     public override object? Invoke(object? obj,BindingFlags flags,Binder? binder,object?[]? args,CultureInfo? culture)
     { args??=Array.Empty<object?>(); return Runtime.Invoke(Handle,obj,args,parameters.Value); }
     public override object[] GetCustomAttributes(bool inherit)=>NativeRuntime.Attributes;

@@ -120,9 +120,143 @@ internal static class WindowMessageTests
                 SendMessage(window, 0x100, new UIntPtr(0x7a), IntPtr.Zero); quality.Update();
                 GetWindowRect(window, out actual); Check(actual.Equals(original), "F11 restores forced-orientation window");
             }
+            // Framework CI can run against the previous official checkout during an upgrade.
+            var installed = Catalog.Discover(packages, logs.Add)["window"].Manifest;
+            if (Version.Parse(installed.Version!) >= new Version(1,0,5))
+                InputMatrix(host, profile, window, quality, logs);
+            else Console.WriteLine($"Window {installed.Version}: input matrix requires 1.0.5 or later.");
             Check(!logs.Any(line => line.Contains("Native hook") || line.Contains("无法接入")), string.Join("\n", logs));
             Console.WriteLine($"Window messages PASS: F11, repeat filtering, maximize, disable restore, actual monitor count={monitors.Count}.");
         }
         finally { DestroyWindow(window); GC.KeepAlive(procedure); }
+    }
+
+    private static void InputMatrix(PluginHost host, string profile, nint window, Campus.Common.CampusQualityManager quality, List<string> logs)
+    {
+        var input = new Campus.Common.CampusInputModule();
+        var schedule = new Campus.InGame.Schedule.ScheduleScreenStepView();
+        var gesture = schedule._dragTraceableArea;
+        var camera = new UnityEngine.Camera();
+        var hand = new Campus.InGame.Exam.HandPresenter();
+        var area = schedule._areaRect;
+        var root = hand._view._handListRoot;
+        var sheet = new Campus.Common.SheetCommonView();
+        var scaler = sheet._canvas._canvasScaler;
+        var canvas = scaler.m_Canvas;
+        var content = sheet._sheetRoot;
+        var handle = new Campus.Common.StandAloneWindow.WindowHandle();
+        var controller = new Campus.Common.ScreenOrientationControllerBase();
+        sheet.Initialize();
+        gesture.Caster = new();
+        void Configure(string orientation, bool resizable)
+        {
+            File.WriteAllText(profile, System.Text.Json.JsonSerializer.Serialize(new { enabled = new[] { "window" }, settings = new { window = new { orientation, resizable } } }));
+            host.ReloadProfile();
+            quality.Update();
+            controller.InternalSetOrientationAsync(Campus.Common.WindowOrientationFixture.Game,false,default);
+            Check((int)controller.LastOrientation == (orientation=="game"?0:orientation=="portrait"?2:3), "live orientation " + orientation);
+        }
+        void Toggle()
+        {
+            SendMessage(window,0x100,new UIntPtr(0x7a),IntPtr.Zero);
+            quality.Update();
+            SendMessage(window,0x101,new UIntPtr(0x7a),IntPtr.Zero);
+        }
+        bool Near(float a, float b) => Math.Abs(a-b)<.001f;
+        void Sample(bool unlocked, bool full, float scale)
+        {
+            var unity = unlocked || full;
+            int u = input.UnityCalls, d = input.DmmCalls;
+            var state = input.GetMousePointerEventData(7);
+            Check(state.Id==7 && state.Source==(unity?"Unity":"DMM") && input.UnityCalls==u+(unity?1:0) &&
+                input.DmmCalls==d+(unity?0:1), "dispatch exactly once: "+string.Join("\n",logs));
+            Check(handle.SetWindowLong(-4,new IntPtr(5))==new IntPtr(unity?0:5),"window procedure follows unlock or F11");
+            area.ProjectionCamera = root.ProjectionCamera = gesture.Caster!.eventCamera = full ? camera : null;
+            area.Scale = root.Scale = scale;
+            area.Origin = root.Origin = new(full?1260:670,220);
+            area.rect = new(-240,0,1080,500);
+            foreach (float x in new[]{-360,-181,-179,0,179,181,360})
+            {
+                // Keep the original screen press fixed during F11 and resize.
+                float dy = x < 0 ? -135 : 135;
+                gesture.DragDelta = new(area.Origin.x+(300+x)*scale-gesture.Position.x,dy*scale);
+                schedule.CheckSelectPosition();
+                Check(Near(schedule.Hit,x), $"schedule x={x} got {schedule.Hit}: "+string.Join("\n",logs));
+                hand.CheckSelectPosition();
+                Check(Near(hand.Hit.x,(300+x)*1.25f+540) && Near(hand.Hit.y,dy),"drag across layout changes");
+            }
+            canvas.renderingDisplaySize = new(1920*scale,1080*scale);
+            canvas.pixelRect = new(0,0,1920*scale,960*scale);
+            content.anchorMax = new(1,1);
+            content.rect = new(0,0,6000,6000);
+            content.Preferred = new(0,1800);
+            scaler.HandleScaleWithScreenSize();
+            Check(Near(scaler.Scale,.5f*scale) && scaler.Pixels==93,"height including reserved gap");
+            area.Scale = scaler.Scale;
+            foreach (float x in new[]{-360,0,360})
+            {
+                gesture.DragDelta = new(area.Origin.x+(300+x)*scaler.Scale-gesture.Position.x,0);
+                schedule.CheckSelectPosition();
+                Check(Near(schedule.Hit,x),"fitted canvas must not double-scale pointer coordinates");
+            }
+            content.Preferred = new(0,500);
+            scaler.HandleScaleWithScreenSize();
+            Check(Near(scaler.Scale,scale),"restore after shrinking sheet");
+            content.Minimum = new(3840,0);
+            scaler.HandleScaleWithScreenSize();
+            Check(Near(scaler.Scale,.5f*scale),"minimum width fit");
+            content.Minimum = default;
+        }
+        gesture.Position = new(730,280);
+        foreach (string direction in new[]{"game","portrait","landscape"})
+        {
+            foreach (bool unlock in new[]{false,true})
+            {
+                Configure(direction,unlock);
+                hand.OnPressCallback(true,gesture);
+                Sample(unlock,false,.75f);
+                Toggle(); Sample(unlock,true,1.5f);
+                Toggle(); Sample(unlock,false,.625f);
+                hand.OnPressCallback(false,gesture);
+                hand._selectPositionX = -77;
+                hand.CheckSelectPosition();
+                Check(hand.Hit.x==-77,"released hand gesture removed");
+            }
+            Configure(direction,true);
+            Toggle();
+            hand.OnPressCallback(true,gesture);
+            Configure(direction,false);
+            Sample(false,true,1.6f);
+            Toggle(); Sample(false,false,.9f);
+            Toggle(); Sample(false,true,1.25f); Toggle();
+            hand.OnDestroy();
+            hand._selectPositionX = -11;
+            hand.CheckSelectPosition();
+            Check(hand.Hit.x==-11,"destroyed presenter removed");
+        }
+        area.Scale = 0;
+        schedule._selectPositionX = -22;
+        schedule.CheckSelectPosition();
+        Check(schedule.Hit==-22,"failed projection leaves game input intact");
+        content.Preferred = new(0,2000);
+        var count = scaler.OriginalCalls;
+        sheet.isActiveAndEnabled = false;
+        scaler.HandleScaleWithScreenSize();
+        sheet.isActiveAndEnabled = true;
+        canvas.targetDisplay=1;
+        scaler.HandleScaleWithScreenSize();
+        canvas.targetDisplay=0;
+        scaler.m_ScreenMatchMode=0;
+        scaler.HandleScaleWithScreenSize();
+        scaler.m_ScreenMatchMode=1;
+        scaler.HandleScaleWithScreenSize();
+        Check(scaler.OriginalCalls==count+3,"inactive, secondary and non-Expand retain Unity, pooled sheet reopens");
+        var unrelated = new UnityEngine.UI.CanvasScaler();
+        unrelated.HandleScaleWithScreenSize();
+        Check(unrelated.OriginalCalls==1,"unrelated canvas untouched");
+        File.WriteAllText(profile,"""{"enabled":[]}"""); host.ReloadProfile();
+        scaler.HandleScaleWithScreenSize();
+        Check(scaler.OriginalCalls==count+4 && input.GetMousePointerEventData(7).Source=="DMM","disabled plugin restores input and scale");
+        Console.WriteLine("Window input PASS: 18 modes, 3 unlock-off transitions, selection edges, live drags, sheets and fallback.");
     }
 }

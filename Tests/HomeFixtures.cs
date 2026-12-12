@@ -4,6 +4,7 @@ namespace UnityEngine
 {
     public partial class Object
     {
+        private static bool IsNativeObjectAlive(Object obj) => obj;
         public static Object[] SceneObjects = Array.Empty<Object>();
         public static Object[] FindObjectsOfType(System.Type type, bool includeInactive) =>
             Resources.LevelButton is { } level && type.IsInstanceOfType(level) ? new Object[] { level } : SceneObjects.Where(type.IsInstanceOfType).ToArray();
@@ -27,6 +28,9 @@ namespace UnityEngine
     public record struct Rect(float x, float y, float width, float height);
     public class RectTransform : Transform
     {
+        public float Scale = 1;
+        public Vector2 Origin, Preferred, Minimum;
+        public Camera? ProjectionCamera;
         public Rect rect { get; set; }
         public Vector2 anchorMin { get; set; }
         public Vector2 anchorMax { get; set; }
@@ -52,6 +56,9 @@ namespace UnityEngine
     public class CanvasGroup : Object { public bool interactable { get; set; } public bool blocksRaycasts { get; set; } public float alpha { get; set; } }
     public class Canvas : Object
     {
+        public int targetDisplay { get; set; }
+        public Vector2 renderingDisplaySize { get; set; }
+        public Rect pixelRect { get; set; }
         public Canvas rootCanvas => this;
         public int renderMode => 0;
         public Camera? worldCamera => null;
@@ -60,7 +67,10 @@ namespace UnityEngine
     {
         public static Vector2 WorldToScreenPoint(Camera? camera, Vector3 world) => new(world.x, world.y);
         public static bool ScreenPointToLocalPointInRectangle(RectTransform parent, Vector2 point, Camera? camera, out Vector2 local)
-        { local = point; return true; }
+        {
+            local = new((point.x-parent.Origin.x)/parent.Scale, (point.y-parent.Origin.y)/parent.Scale);
+            return camera == parent.ProjectionCamera && parent.Scale > 0;
+        }
     }
     public static class Resources
     {

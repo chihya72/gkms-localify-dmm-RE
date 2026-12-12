@@ -3,10 +3,12 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <OutputPath>bin\$(Configuration)\example\</OutputPath>
     <EnableDynamicLoading>true</EnableDynamicLoading>
+    <GkmsPluginManifest>$(MSBuildProjectDirectory)\example.plugin.json</GkmsPluginManifest>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="ExamplePlugin.cs;ExampleSettingsUi.cs;ContractProbe.cs" />
     <ProjectReference Include="..\Sdk\Gkms.Sdk.csproj" Private="false" />
     <None Include="example.plugin.json" CopyToOutputDirectory="PreserveNewest" TargetPath="plugin.json" />
   </ItemGroup>
+  <Import Project="..\Sdk\Gkms.Sdk.targets" />
 </Project>

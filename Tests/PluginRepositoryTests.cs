@@ -81,6 +81,9 @@ internal static class PluginRepositoryTests
         Check(migrated.OfficialUrl == PluginRepositoryStore.DefaultOfficialUrl && !migrated.OfficialEnabled &&
             PluginRepositoryStore.Owns(migrated, "frame-rate", PluginRepositoryStore.Sources(migrated).Single()),
             "former release source migrates to raw without losing disabled state or official ownership");
+        PluginRepositoryStore.SetOfficialUrl(root, PluginRepositoryStore.LegacyOfficialUrl);
+        Check(PluginRepositoryStore.Read(root).OfficialUrl == PluginRepositoryStore.DefaultOfficialUrl,
+            "old raw default migrates to version-aware catalog");
         PluginRepositoryStore.SetOfficialUrl(root, "");
         PluginRepositoryStore.Enable(root, "official", true);
         Check(PluginRepositoryStore.Sources(PluginRepositoryStore.Read(root)).Single().Bundled, "explicit offline selection survives settings round trip");
@@ -137,12 +140,12 @@ internal static class PluginRepositoryTests
 
         var original = Catalog.Discover(packages, _ => { })["frame-rate"];
         var manifest = original.Manifest with { Id = "repository-test", Name = "Repository fixture", Version = "1.0.0" };
-        byte[] MakeZip(string version)
+        byte[] MakeZip(string version, string? minimum = null)
         {
             using var bytes = new MemoryStream();
             using (var zip = new ZipArchive(bytes, ZipArchiveMode.Create, true))
             {
-                using (var entry = zip.CreateEntry("plugin.json").Open()) entry.Write(JsonSerializer.SerializeToUtf8Bytes(manifest with { Version = version }, Catalog.Json));
+                using (var entry = zip.CreateEntry("plugin.json").Open()) entry.Write(JsonSerializer.SerializeToUtf8Bytes(manifest with { Version = version, MinimumFrameworkVersion = minimum }, Catalog.Json));
                 using (var entry = zip.CreateEntry(manifest.Assembly).Open()) entry.Write(File.ReadAllBytes(Path.Combine(original.Directory, manifest.Assembly)));
                 using (var entry = zip.CreateEntry("resources/default.txt").Open()) entry.Write(Encoding.UTF8.GetBytes("package defaults"));
             }
@@ -166,6 +169,24 @@ internal static class PluginRepositoryTests
         var offer = (await service.RefreshAsync()).Single().Plugins.Single();
         Check(offer.Source.Id == source.Id, "real HTTP index and relative ZIP URL");
         Check(offer.Plugin.Matches("fps"), "flat catalog tags survive HTTP parsing");
+        Check(Catalog.CompatibilityError(2, "2.0.7") == null && Catalog.CompatibilityError(2, Catalog.FrameworkVersion) == null,
+            "compatible minimum including current framework");
+        foreach (var minimum in new[]{"", "2.0", "2.0.8.0", " 2.0.8", "2.0.8-beta", "99.0.0"})
+        {
+            var incompatible = manifest with { MinimumFrameworkVersion = minimum };
+            await Fails(() => { Catalog.ParseManifest(JsonSerializer.Serialize(incompatible, Catalog.Json)); return Task.CompletedTask; },
+                "host rejects unsupported minimum " + minimum);
+        }
+        var localZip = Path.Combine(root, "future.zip");
+        File.WriteAllBytes(localZip, MakeZip("1.0.0", "99.0.0"));
+        await Fails(() => { using var blocked = PluginInstallation.Prepare(root, localZip); return Task.CompletedTask; },
+            "local ZIP checks actual manifest");
+        server.Set("/repo/plugin.zip", MakeZip("1.0.0", "99.0.0"));
+        await Fails(() => service.InstallAsync(offer, false), "index cannot hide incompatible ZIP");
+        server.Set("/repo/plugin.zip", MakeZip("1.0.0", "2.0.7"));
+        await Fails(() => service.InstallAsync(offer with {Plugin = offer.Plugin with { MinimumFrameworkVersion = "2.0.8" }}, false),
+            "declared minimum must match downloaded manifest");
+        Publish("1.0.0", flat:true);
         installed = await service.InstallAsync(offer, false);
         var resources = Path.Combine(installed.Directory, "resources");
         File.WriteAllText(Path.Combine(resources, "local.txt"), "用户资源");
@@ -283,6 +304,22 @@ internal static class PluginRepositoryTests
         updateMessages = await service.UpdateAllAsync(new[] { stale });
         Check(updateMessages.Single().Contains("需要 API 99") && Catalog.Discover(Path.Combine(root, "plugins"), _ => { })[manifest.Id].Directory == installed.Directory,
             "fresh API requirement is checked before downloading an update");
+        foreach (var flat in new[] { true, false })
+        {
+            var future = metadata with {Version="1.9.0", MinimumFrameworkVersion="99.0.0"};
+            server.Set("/repo/index.json", flat
+                ? JsonSerializer.SerializeToUtf8Bytes(new[]{PluginMasterEntry.FromPlugin(future)},PluginRepositoryFormat.MasterJson)
+                : JsonSerializer.SerializeToUtf8Bytes(new RepositoryIndex(1,"future",new[]{future}),Catalog.Json));
+            var refreshed = await service.RefreshAsync();
+            var blocked = refreshed.Single(r => r.Source.Id == source.Id).Plugins.Single();
+            Check(blocked.Plugin.CompatibilityError?.Contains("99.0.0") == true, "both indexes preserve minimum");
+            var currentPackages = Catalog.Discover(Path.Combine(root, "plugins"), _ => { });
+            Check(!PluginRepositoryService.Updates(refreshed,currentPackages,PluginRepositoryStore.Read(root)).Any(o => o.Plugin.Id == manifest.Id),
+                "incompatible update not offered");
+            var message = (await service.UpdateAllAsync(new[]{stale})).Single();
+            Check(message.Contains("99.0.0") && Catalog.Discover(Path.Combine(root,"plugins"),_=>{})[manifest.Id].Directory == installed.Directory,
+                "stale update rechecks minimum and preserves old package");
+        }
         Publish("1.8.0");
 
         PluginRepositoryStore.Remove(root, source.Id);

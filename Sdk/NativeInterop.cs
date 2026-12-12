@@ -10,6 +10,21 @@ public interface INativeObject
 
 public interface INativeByteBuffer { byte[] CopyBytes(); }
 
+// Calling a virtual base implementation through ordinary reflection dispatches
+// back to the override. Only use this optional interface for explicit base calls.
+public interface INativeDeclaredMethod
+{
+    bool SharesImplementation(System.Reflection.MethodInfo other);
+    object? InvokeDeclared(object instance, params object?[] arguments);
+}
+
+// A CLR WeakReference to a temporary wrapper can die before the game object.
+public interface INativeWeakReferenceSource
+{
+    INativeWeakReference CreateWeakReference();
+}
+public interface INativeWeakReference : IDisposable { object? Target { get; } }
+
 // Optional engine bindings can survive IL2CPP managed-code stripping.
 public interface INativeInternalCalls { IntPtr ResolveInternalCall(string signature); }
 

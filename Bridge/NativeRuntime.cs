@@ -223,7 +223,7 @@ public sealed unsafe class NativeRuntime
         if(type==typeof(char)) { Marshal.WriteInt16(address,(short)Convert.ToChar(value)); return; }
         Marshal.StructureToPtr(Interop.ConvertValue(type,value) ?? Activator.CreateInstance(type)!,address,false);
     }
-    internal object? Invoke(nint method, object? instance, object?[] arguments, NativeParameter[] parameters)
+    internal object? Invoke(nint method, object? instance, object?[] arguments, NativeParameter[] parameters, bool dispatchVirtual = true)
     {
         if(arguments.Length!=parameters.Length) throw new TargetParameterCountException();
         using var scope=new NativeMemoryScope();
@@ -236,7 +236,7 @@ public sealed unsafe class NativeRuntime
         }
         nint exception=0;
         var obj=instance is NativeObject native ? native.Pointer : 0;
-        if(obj!=0)
+        if(dispatchVirtual && obj!=0)
         {
             uint implementation=0;
             var flags=((delegate* unmanaged[Cdecl]<nint,uint*,uint>)Export("method_get_flags"))(method,&implementation);
@@ -252,6 +252,7 @@ public sealed unsafe class NativeRuntime
     // Unity 6 Il2CppGCHandle is a pointer, including for temporary strings in
     // hook callbacks. A uint truncates the address before get_target/free use it.
     internal nint Root(nint obj) => ((delegate* unmanaged[Cdecl]<nint,byte,nint>)Export("gchandle_new"))(obj,0);
+    internal nint WeakRoot(nint obj) => ((delegate* unmanaged[Cdecl]<nint,byte,nint>)Export("gchandle_new_weakref"))(obj,0);
     internal nint Target(nint handle) => ((delegate* unmanaged[Cdecl]<nint,nint>)Export("gchandle_get_target"))(handle);
     internal void Release(nint handle) { if(handle!=0) ((delegate* unmanaged[Cdecl]<nint,void>)Export("gchandle_free"))(handle); }
     internal nint NewObject(nint klass) => P1("object_new",klass);
@@ -261,7 +262,7 @@ public sealed unsafe class NativeRuntime
     { public nint Pointer {get;} public Utf8(string value)=>Pointer=Marshal.StringToCoTaskMemUTF8(value); public void Dispose()=>Marshal.FreeCoTaskMem(Pointer); }
 }
 
-public class NativeObject : INativeObject
+public class NativeObject : INativeObject, INativeWeakReferenceSource
 {
     internal readonly NativeRuntime Runtime;
     private readonly nint root;
@@ -269,6 +270,24 @@ public class NativeObject : INativeObject
     public nint Pointer => Runtime.Target(root);
     internal NativeObject(NativeRuntime runtime, NativeType type,nint pointer) { Runtime=runtime; NativeType=type; root=runtime.Root(pointer); }
     ~NativeObject() { Runtime.Release(root); }
+    public INativeWeakReference CreateWeakReference()
+    {
+        var handle = Runtime.WeakRoot(Pointer);
+        GC.KeepAlive(this);
+        if (handle == 0) throw new InvalidOperationException("Cannot allocate IL2CPP weak handle.");
+        return new WeakHandle(Runtime, handle);
+    }
+    private sealed class WeakHandle(NativeRuntime runtime, nint handle) : INativeWeakReference
+    {
+        private nint weak = handle;
+        public object? Target { get { lock (this) return weak == 0 ? null : runtime.Wrap(runtime.Target(weak)); } }
+        ~WeakHandle() => runtime.Release(weak);
+        public void Dispose()
+        {
+            lock (this) { runtime.Release(weak); weak = 0; }
+            GC.SuppressFinalize(this);
+        }
+    }
     public override bool Equals(object? other)=>other is NativeObject obj && Pointer==obj.Pointer;
     public override int GetHashCode()=>Pointer.GetHashCode();
     public override string ToString()=>NativeType.FullName??NativeType.Name;

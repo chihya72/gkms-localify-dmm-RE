@@ -25,6 +25,7 @@ internal sealed record RepositoryPlugin(string Id, string Name, string Version, 
     public string? Assembly { get; init; }
     public string? ReleaseNotes { get; init; }
     public string? Punchline { get; init; }
+    public string? MinimumFrameworkVersion { get; init; }
     public string? Category { get; init; }
     public string[] Tags { get; init; } = Array.Empty<string>();
     public string? RepositoryUrl { get; init; }
@@ -34,10 +35,92 @@ internal sealed record RepositoryPlugin(string Id, string Name, string Version, 
     public bool HasResourceUpdater { get; init; }
     public Dictionary<string, string>? Names { get; init; }
     public string DisplayName(string language) => Names?.GetValueOrDefault(language) ?? Name;
-    public bool Matches(string query) => string.IsNullOrWhiteSpace(query) ||
-        string.Join(" ", new[] { Id, Name, Author, Description, Punchline, Category }
-            .Concat(Names?.Values ?? Enumerable.Empty<string>()).Concat(Tags))
-            .Contains(query.Trim(), StringComparison.OrdinalIgnoreCase);
+    public bool Matches(string query) => PluginSearch.For(this).Rank(PluginSearch.Words(query))>=0;
+    internal string? CompatibilityError => Catalog.CompatibilityError(ApiVersion, MinimumFrameworkVersion);
+    internal bool MoreTags { get; init; }
+    internal RepositoryPlugin ForDisplay()
+    {
+        var info=PluginSearch.For(this);
+        // Keep the original index on disk untouched. Release oversized tag arrays after parsing.
+        if(Tags!=null && Tags.SequenceEqual(info.Tags)) return this;
+        return this with {Tags=info.Tags,MoreTags=MoreTags || info.Overflow};
+    }
+}
+
+// A display/search projection only. Package identity, subscriptions and the original manifest stay intact.
+internal sealed class PluginSearch
+{
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<RepositoryPlugin,PluginSearch> offers=new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Manifest,PluginSearch> installed=new();
+    public static PluginSearch For(RepositoryPlugin p) => offers.GetValue(p,static v=>
+        new(v.Id,v.Name,v.Names,v.Author,v.Description,v.Punchline,v.Category,v.Tags));
+    public static PluginSearch For(Manifest p) => installed.GetValue(p,static v=>
+        new(v.Id,v.Name,v.Names,v.Author,v.Description,v.Punchline,v.Category,v.Tags));
+    public static string[] Words(string query) => query.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries);
+    private readonly string[] titles;
+    private readonly string?[] text;
+    public string Group { get; }
+    public string Category { get; }
+    public string[] Tags { get; }
+    public const int TagLimit = 5;
+    public bool Overflow { get; }
+    private static string Clean(string? input)
+    {
+        var value=input?.Trim()??"";
+        if(value.Length==0 || value.Length>48 || value.Contains("##") || value.Any(char.IsControl)) return "";
+        if(value.Length>24 && value.EnumerateRunes().Count()>24) return "";
+        return value.Contains("  ",StringComparison.Ordinal) ? string.Join(" ",Words(value)) : value;
+    }
+    private PluginSearch(string id,string name,Dictionary<string,string>? names,string? author,string? description,
+        string? punchline,string? category,string[]? tags)
+    {
+        Category=Clean(category);
+        Group=Category switch
+        {
+            ""=>"未分类",
+            "汉化资源" or "画面与窗口" or "摄影与镜头" or "游戏辅助" or "开发工具"=>Category,
+            _=>"其他"
+        };
+        var accepted=new List<string>(TagLimit);
+        foreach(var item in tags??Array.Empty<string>())
+        {
+            var tag=Clean(item);
+            if(tag.Length==0 || accepted.Contains(tag,StringComparer.OrdinalIgnoreCase)) continue;
+            if(accepted.Count==TagLimit) {Overflow=true;break;}
+            accepted.Add(tag);
+        }
+        Tags=accepted.ToArray();
+        titles=new[]{id,name}.Concat(names?.Values??Enumerable.Empty<string>()).Where(v=>!string.IsNullOrWhiteSpace(v)).ToArray();
+        text=new[]{Category,Group,author,punchline,description};
+    }
+    // All words must match. Repeating tags cannot improve the score.
+    public int Rank(string[] words)
+    {
+        int rank=0;
+        foreach(var word in words)
+        {
+            int best=4;
+            foreach(var title in titles)
+            {
+                if(title.Equals(word,StringComparison.OrdinalIgnoreCase)) {best=0;break;}
+                if(title.Contains(word,StringComparison.OrdinalIgnoreCase)) best=1;
+            }
+            if(best>1)
+            {
+                foreach(var tag in Tags)
+                {
+                    if(tag.Equals(word,StringComparison.OrdinalIgnoreCase)) {best=2;break;}
+                    if(tag.Contains(word,StringComparison.OrdinalIgnoreCase)) best=3;
+                }
+                if(best==4)
+                    foreach(var field in text)
+                        if(field?.Contains(word,StringComparison.OrdinalIgnoreCase)==true) {best=3;break;}
+            }
+            if(best==4) return -1;
+            rank+=best;
+        }
+        return rank;
+    }
 }
 internal sealed record RepositoryIndex(int SchemaVersion, string Name, RepositoryPlugin[] Plugins);
 internal sealed record PluginOffer(PluginSource Source, RepositoryPlugin Plugin);
@@ -51,6 +134,7 @@ internal sealed record PluginMasterEntry(string InternalName, string Name, strin
     public string? DownloadLinkUpdate { get; init; }
     public string? Assembly { get; init; }
     public string? Punchline { get; init; }
+    public string? MinimumFrameworkVersion { get; init; }
     public string? Category { get; init; }
     public string[] Tags { get; init; } = Array.Empty<string>();
     public string? RepoUrl { get; init; }
@@ -61,13 +145,13 @@ internal sealed record PluginMasterEntry(string InternalName, string Name, strin
     public bool HasResourceUpdater { get; init; }
     public RepositoryPlugin ToPlugin() => new(InternalName, Name, AssemblyVersion, GkmsApiLevel, Author, Description, DownloadLinkInstall)
     {
-        Assembly = Assembly, UpdateUrl = DownloadLinkUpdate, Punchline = Punchline, Category = Category, Tags = Tags,
+        MinimumFrameworkVersion = MinimumFrameworkVersion, Assembly = Assembly, UpdateUrl = DownloadLinkUpdate, Punchline = Punchline, Category = Category, Tags = Tags,
         RepositoryUrl = RepoUrl, ReleaseNotes = Changelog, Names = Names, RequiresRestart = RequiresRestart,
         HasSettingsUi = HasSettingsUi, HasResourceUpdater = HasResourceUpdater
     };
     public static PluginMasterEntry FromPlugin(RepositoryPlugin p) => new(p.Id, p.Name, p.Version, p.ApiVersion, p.Author, p.Description, p.DownloadUrl)
     {
-        Assembly = p.Assembly, DownloadLinkUpdate = p.UpdateUrl ?? p.DownloadUrl, Punchline = p.Punchline,
+        MinimumFrameworkVersion = p.MinimumFrameworkVersion, Assembly = p.Assembly, DownloadLinkUpdate = p.UpdateUrl ?? p.DownloadUrl, Punchline = p.Punchline,
         Category = p.Category, Tags = p.Tags, RepoUrl = p.RepositoryUrl, Changelog = p.ReleaseNotes, Names = p.Names,
         RequiresRestart = p.RequiresRestart, HasSettingsUi = p.HasSettingsUi, HasResourceUpdater = p.HasResourceUpdater
     };
@@ -127,7 +211,9 @@ internal sealed class PluginVersion : IComparable<PluginVersion>
 
 internal static class PluginRepositoryStore
 {
-    public const string DefaultOfficialUrl = "https://raw.githubusercontent.com/chihya72/gkms-localify-dmm-RE-official-plugins/main/pluginmaster.json";
+    private const string OfficialRoot = "https://raw.githubusercontent.com/chihya72/gkms-localify-dmm-RE-official-plugins/main/";
+    public const string DefaultOfficialUrl = OfficialRoot + "pluginmaster-v2.json";
+    internal const string LegacyOfficialUrl = OfficialRoot + "pluginmaster.json";
     internal const string FormerOfficialUrl = "https://github.com/chihya72/gkms-localify-dmm-RE-official-plugins/releases/latest/download/pluginmaster.json";
     private const string SettingsFile = "plugin-repositories.json";
     public static RepositorySettings Read(string root)
@@ -139,7 +225,8 @@ internal static class PluginRepositoryStore
             value.Sources.Any(s => s == null || s.Id == "official" || string.IsNullOrWhiteSpace(s.Id) || string.IsNullOrWhiteSpace(s.Name) || s.Url == null) ||
             value.Sources.Select(s => s.Id).Distinct().Count() != value.Sources.Length)
             throw new InvalidDataException("插件源配置无效。");
-        if (value.OfficialUrl == FormerOfficialUrl) value = value with { OfficialUrl = DefaultOfficialUrl };
+        if (value.OfficialUrl is FormerOfficialUrl or LegacyOfficialUrl) value = value with { OfficialUrl = DefaultOfficialUrl };
+        if (value.OfficialUrl == OfficialRoot + "index.json") value = value with { OfficialUrl = OfficialRoot + "index-v2.json" };
         if (value.OfficialUrl.Length != 0) NormalizeUrl(value.OfficialUrl);
         foreach (var source in value.Sources) NormalizeUrl(source.Url);
         return value;
@@ -279,7 +366,7 @@ internal sealed class PluginRepositoryClient
             _ = DownloadLocation(new(source, plugin), update: true);
             if (plugin.RepositoryUrl != null) PluginRepositoryStore.NormalizeUrl(plugin.RepositoryUrl);
         }
-        return new(source, plugins.Select(p => new PluginOffer(source, p)).ToArray());
+        return new(source, plugins.Select(p => new PluginOffer(source, p.ForDisplay())).ToArray());
     }
     private static string DownloadLocation(PluginOffer offer, bool update = false)
     {
@@ -292,7 +379,7 @@ internal sealed class PluginRepositoryClient
     }
     public async Task<PluginInstallation.Prepared> DownloadAsync(PluginOffer offer, IProgress<PluginTransferProgress>? progress, CancellationToken token, bool update = false)
     {
-        if (!Catalog.Supports(offer.Plugin.ApiVersion)) throw new InvalidDataException($"需要 API {offer.Plugin.ApiVersion}，当前宿主 API {Catalog.ApiVersion}。");
+        if (offer.Plugin.CompatibilityError is { } reason) throw new InvalidDataException(reason);
         var path = Path.Combine(root, ".plugin-download-" + Guid.NewGuid().ToString("N") + ".zip");
         try
         {
@@ -320,8 +407,9 @@ internal sealed class PluginRepositoryClient
             var prepared = PluginInstallation.Prepare(root, path);
             var manifest = prepared.Manifest;
             if (manifest.Id != offer.Plugin.Id || manifest.Version != offer.Plugin.Version || manifest.ApiVersion != offer.Plugin.ApiVersion ||
+                offer.Plugin.MinimumFrameworkVersion != null && manifest.MinimumFrameworkVersion != offer.Plugin.MinimumFrameworkVersion ||
                 offer.Plugin.Assembly != null && manifest.Assembly != offer.Plugin.Assembly)
-            { prepared.Dispose(); throw new InvalidDataException("下载包的 ID、版本或 API 与订阅索引不一致。"); }
+            { prepared.Dispose(); throw new InvalidDataException("下载包的 ID、版本、最低框架版本或 API 与订阅索引不一致。"); }
             return prepared;
         }
         finally { if (File.Exists(path)) File.Delete(path); }
@@ -361,7 +449,7 @@ internal static class PluginRepositoryPublisher
             PluginVersion.Parse(manifest.Version!);
             plugins.Add(new(manifest.Id, manifest.Name, manifest.Version!, manifest.ApiVersion, manifest.Author!, manifest.Description!, Path.GetFileName(file))
             {
-                Assembly = manifest.Assembly, Names = manifest.Names, Punchline = manifest.Punchline,
+                MinimumFrameworkVersion = manifest.MinimumFrameworkVersion, Assembly = manifest.Assembly, Names = manifest.Names, Punchline = manifest.Punchline,
                 Category = manifest.Category, Tags = manifest.Tags, RepositoryUrl = manifest.RepositoryUrl,
                 RequiresRestart = !manifest.SupportsHotEnable || !manifest.SupportsHotDisable,
                 HasSettingsUi = manifest.HasSettingsUi, HasResourceUpdater = manifest.ResourceUpdater != null

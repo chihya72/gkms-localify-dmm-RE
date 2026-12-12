@@ -15,7 +15,7 @@ internal sealed class PluginRepositoryPanel : IDisposable
             return new PluginOffer(LocalSource, new RepositoryPlugin(m.Id, m.Name, m.Version ?? "", m.ApiVersion,
                 m.Author ?? "", m.Description ?? "", "")
             {
-                Names = m.Names, Punchline = m.Punchline, Category = m.Category, Tags = m.Tags,
+                MinimumFrameworkVersion = m.MinimumFrameworkVersion, Names = m.Names, Punchline = m.Punchline, Category = m.Category, Tags = m.Tags ?? Array.Empty<string>(),
                 RepositoryUrl = m.RepositoryUrl, RequiresRestart = m.RequiresRestart,
                 HasSettingsUi = m.HasSettingsUi, HasResourceUpdater = m.ResourceUpdater != null
             });
@@ -43,9 +43,23 @@ internal sealed class PluginRepositoryPanel : IDisposable
 
     public PluginRepositoryPanel(string root, Action beforeChange, Action changed, Action<string> log)
     { this.root = root; this.beforeChange = beforeChange; this.changed = changed; this.log = log; service = new(root); ReloadLocal(); }
+    private string? readError;
+    private bool ShowReadError()
+    {
+        if (readError == null) return false;
+        Gkms.Sdk.PluginUiText.Wrapped(readError);
+        if (ImGui.Button("重新读取插件源配置")) ReloadLocal();
+        return true;
+    }
     private void ReloadLocal()
     {
-        settings = PluginRepositoryStore.Read(root);
+        try { settings = PluginRepositoryStore.Read(root); readError = null; }
+        catch (Exception error) when (error is System.Text.Json.JsonException or InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            readError = "无法读取插件源。请检查 plugin-repositories.json 或本地订阅包。"+error.GetBaseException().Message;
+            initialized = false;
+            return;
+        }
         installed = Catalog.Discover(Path.Combine(root, "plugins"), log);
         officialUrl = settings.OfficialUrl;
     }
@@ -93,20 +107,71 @@ internal sealed class PluginRepositoryPanel : IDisposable
     private sealed record Transfer(Action<PluginTransferProgress> ReportValue) : IProgress<PluginTransferProgress>
     { public void Report(PluginTransferProgress value) => ReportValue(value); }
 
-    public void DrawLibrary()
+    private sealed record Row(PluginOffer Offer,string Key,PluginSearch Info,bool Installed,bool Update);
+    private readonly record struct Query(string Text,string Source,string Category,string Tag,int State,string Language);
+    private Query? lastQuery;
+    private RepositoryResult[]? lastResults;
+    private IReadOnlyDictionary<string,Package>? lastInstalled;
+    private RepositorySettings? lastSettings;
+    private PluginOffer[] updates=Array.Empty<PluginOffer>();
+    private Row[] all=Array.Empty<Row>(),rows=Array.Empty<Row>();
+    private string[] categories=Array.Empty<string>();
+    private string tagFilter="";
+    private Row? selectedRow;
+    private bool resetScroll;
+    private static readonly string[] filterLabels={"全部插件","未安装","已安装","可更新"};
+
+    private void IndexOffers()
     {
+        if(ReferenceEquals(results,lastResults) && ReferenceEquals(installed,lastInstalled) && ReferenceEquals(settings,lastSettings)) return;
+        updates=PluginRepositoryService.Updates(results,installed,settings);
+        var newer=updates.ToHashSet();
+        all=results.SelectMany(r=>r.Plugins).Concat(LocalOffers(installed,settings)).Select(o=>
+            new Row(o,o.Source.Id+"/"+o.Plugin.Id,PluginSearch.For(o.Plugin),installed.ContainsKey(o.Plugin.Id),newer.Contains(o))).ToArray();
+        categories=all.Select(row=>row.Info.Group).Distinct().OrderBy(c=>c,StringComparer.Ordinal).ToArray();
+        if(!categories.Contains(categoryFilter)) categoryFilter="";
+        if(!all.Any(r=>r.Offer.Source.Id==sourceFilter)) sourceFilter="";
+        lastResults=results; lastInstalled=installed; lastSettings=settings; lastQuery=null;
+    }
+    private void FilterRows()
+    {
+        var query=new Query(search,sourceFilter,categoryFilter,tagFilter,filter,UiText.Language);
+        if(lastQuery==query) return;
+        var words=PluginSearch.Words(search);
+        rows=all.Where(r=>
+            (sourceFilter.Length==0 || sourceFilter==r.Offer.Source.Id) &&
+            (categoryFilter.Length==0 || categoryFilter==r.Info.Group) &&
+            (tagFilter.Length==0 || r.Info.Tags.Contains(tagFilter,StringComparer.OrdinalIgnoreCase)) &&
+            (filter==0 || filter==1 && !r.Installed || filter==2 && r.Installed || filter==3 && r.Update))
+            .Select(r=>(row:r,rank:r.Info.Rank(words))).Where(x=>x.rank>=0)
+            .OrderBy(x=>x.rank).ThenBy(x=>x.row.Offer.Plugin.DisplayName(UiText.Language),StringComparer.Ordinal)
+            .Select(x=>x.row).ToArray();
+        selectedRow=rows.FirstOrDefault(r=>r.Key==selection);
+        resetScroll=true;
+        lastQuery=query;
+    }
+    public unsafe void DrawLibrary()
+    {
+        if (ShowReadError()) return;
         if (!initialized && !Busy) Refresh();
         ImGui.BeginDisabled(Busy);
         if (ImGui.Button("检查所有插件更新")) Refresh();
-        var updates = PluginRepositoryService.Updates(results, installed, settings);
+        IndexOffers();
         ImGui.SameLine();
-        ImGui.BeginDisabled(!updates.Any(o => Catalog.Supports(o.Plugin.ApiVersion)));
+        ImGui.BeginDisabled(updates.Length == 0);
         if (ImGui.Button($"更新全部 ({updates.Length})")) { pendingOffers = updates; pendingUpdate = true; confirm = true; }
         ImGui.EndDisabled();
         ImGui.EndDisabled();
+        if(tagFilter.Length>0 && ImGui.SmallButton("标签  "+tagFilter+"  ×")) tagFilter="";
         ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextWithHint("##repository-search", "搜索名称、作者、说明或标签", ref search, 256);
-        ImGui.SetNextItemWidth(125); ImGui.Combo("##repository-filter", ref filter, new[] { "全部插件", "未安装", "已安装", "可更新" }, 4);
+        ImGui.InputTextWithHint("##repository-search", "搜索名称、作者、分类或标签，空格分隔多个关键词", ref search, 256);
+        ImGui.SetNextItemWidth(Math.Max(125,ImGui.GetFontSize()*6));
+        if(ImGui.BeginCombo("##repository-filter",filterLabels[filter]))
+        {
+            for(int i=0;i<filterLabels.Length;i++)
+                if(ImGui.Selectable(filterLabels[i],filter==i)) filter=i;
+            ImGui.EndCombo();
+        }
         ImGui.SameLine(); ImGui.SetNextItemWidth(-1);
         var sources = PluginRepositoryStore.Sources(settings).Append(LocalSource).ToArray();
         if (ImGui.BeginCombo("##repository-source", sources.FirstOrDefault(s => s.Id == sourceFilter)?.Name ?? "全部来源"))
@@ -115,46 +180,54 @@ internal sealed class PluginRepositoryPanel : IDisposable
             foreach (var source in sources) if (ImGui.Selectable(source.Name + "##" + source.Id, sourceFilter == source.Id)) sourceFilter = source.Id;
             ImGui.EndCombo();
         }
-        var offers = results.SelectMany(r => r.Plugins).Concat(LocalOffers(installed, settings)).ToArray();
         ImGui.SetNextItemWidth(-1);
         if (ImGui.BeginCombo("##repository-category", categoryFilter.Length == 0 ? "全部分类" : categoryFilter))
         {
             if (ImGui.Selectable("全部分类", categoryFilter.Length == 0)) categoryFilter = "";
-            foreach (var category in offers.Select(o => o.Plugin.Category)
-                .Where(c => !string.IsNullOrWhiteSpace(c)).Distinct().OrderBy(c => c, StringComparer.Ordinal))
-                if (ImGui.Selectable(category!, categoryFilter == category)) categoryFilter = category!;
+            foreach (var category in categories)
+                if (ImGui.Selectable(category, categoryFilter == category)) categoryFilter = category;
             ImGui.EndCombo();
         }
-        var rows = offers.Where(o =>
-            (sourceFilter.Length == 0 || sourceFilter == o.Source.Id) &&
-            (categoryFilter.Length == 0 || categoryFilter == o.Plugin.Category) && o.Plugin.Matches(search) &&
-            (filter == 0 || filter == 1 && !installed.ContainsKey(o.Plugin.Id) || filter == 2 && installed.ContainsKey(o.Plugin.Id) ||
-             filter == 3 && updates.Contains(o))).OrderBy(o => o.Plugin.DisplayName(UiText.Language), StringComparer.Ordinal).ToArray();
+        FilterRows();
         var left = Math.Clamp(ImGui.GetContentRegionAvail().X * .37f, 170, 330);
         ImGui.BeginChild("repository-list", new Vector2(left, -100), true);
-        foreach (var offer in rows)
+        if(rows.Length>0)
         {
-            var key = offer.Source.Id + "/" + offer.Plugin.Id;
-            var position = ImGui.GetCursorScreenPos();
-            var lineHeight = ImGui.GetTextLineHeight();
-            var lineGap = ImGui.GetStyle().ItemSpacing.Y;
-            if (ImGui.Selectable("##" + key, selection == key, ImGuiSelectableFlags.None, new Vector2(0, lineHeight * 2 + lineGap))) selection = key;
-            var draw = ImGui.GetWindowDrawList();
-            draw.AddText(position, ImGui.GetColorU32(ImGuiCol.Text), offer.Plugin.DisplayName(UiText.Language));
-            var metadata = SourceLabel(offer.Source) + " · " + offer.Plugin.Version + " · ";
-            var secondLine = position + new Vector2(0, lineHeight + lineGap);
-            draw.AddText(secondLine, ImGui.GetColorU32(ImGuiCol.TextDisabled), metadata);
-            var isInstalled = installed.ContainsKey(offer.Plugin.Id);
-            var installedText = isInstalled ? "已安装" : "未安装";
-            if (updates.Contains(offer)) installedText += " · 可更新";
-            draw.AddText(secondLine + new Vector2(ImGui.CalcTextSize(metadata).X, 0),
-                ImGui.GetColorU32(isInstalled ? new Vector4(.4f,.85f,.6f,1) : new Vector4(.65f,.65f,.65f,1)), installedText);
+            if(ImGui.IsWindowAppearing() || resetScroll) {ImGui.SetScrollY(0); resetScroll=false;}
+            ImGuiListClipperPtr clipper=ImGuiNative.ImGuiListClipper_ImGuiListClipper();
+            try
+            {
+                clipper.Begin(rows.Length);
+                while(clipper.Step())
+                {
+                    for(int i=clipper.DisplayStart;i<clipper.DisplayEnd;i++)
+                    {
+                        var row=rows[i];
+                        var offer=row.Offer;
+                        var key=row.Key;
+                        var position = ImGui.GetCursorScreenPos();
+                        var lineHeight = ImGui.GetTextLineHeight();
+                        var lineGap = ImGui.GetStyle().ItemSpacing.Y;
+                        if (ImGui.Selectable("##" + key, selection == key, ImGuiSelectableFlags.None, new Vector2(0, lineHeight * 2 + lineGap))) { selection = key; selectedRow=row; }
+                        var draw = ImGui.GetWindowDrawList();
+                        draw.AddText(position, ImGui.GetColorU32(ImGuiCol.Text), offer.Plugin.DisplayName(UiText.Language));
+                        var metadata = SourceLabel(offer.Source) + " · " + offer.Plugin.Version + " · ";
+                        var secondLine = position + new Vector2(0, lineHeight + lineGap);
+                        draw.AddText(secondLine, ImGui.GetColorU32(ImGuiCol.TextDisabled), metadata);
+                        var isInstalled = row.Installed;
+                        var installedText = isInstalled ? "已安装" : "未安装";
+                        if (row.Update) installedText += " · 可更新";
+                        draw.AddText(secondLine + new Vector2(ImGui.CalcTextSize(metadata).X, 0),
+                            ImGui.GetColorU32(isInstalled ? new Vector4(.4f,.85f,.6f,1) : new Vector4(.65f,.65f,.65f,1)), installedText);
+                    }
+                }
+            }
+            finally {clipper.Destroy();}
         }
         if (rows.Length == 0) Gkms.Sdk.PluginUiText.Wrapped(Busy ? "正在读取插件源…" : "没有符合条件的插件。可在「订阅源」添加来源，或查看下方错误。");
         ImGui.EndChild(); ImGui.SameLine();
         ImGui.BeginChild("repository-detail", new Vector2(0, -100), true);
-        var selected = rows.FirstOrDefault(o => o.Source.Id + "/" + o.Plugin.Id == selection);
-        if (selected != null) DrawDetails(selected);
+        if (selectedRow != null) DrawDetails(selectedRow.Offer);
         else Gkms.Sdk.PluginUiText.Wrapped("选择插件查看版本、来源和说明，然后下载安装。插件资源更新仍在各插件自己的设置页中。");
         ImGui.EndChild();
         foreach (var error in results.Where(r => r.Error != null))
@@ -167,8 +240,21 @@ internal sealed class PluginRepositoryPanel : IDisposable
         ImGui.TextUnformatted(plugin.DisplayName(UiText.Language)); ImGui.TextDisabled(plugin.Id);
         Gkms.Sdk.PluginUiText.Wrapped("作者: " + plugin.Author);
         if (!string.IsNullOrWhiteSpace(plugin.Punchline)) Gkms.Sdk.PluginUiText.Wrapped(plugin.Punchline);
-        if (!string.IsNullOrWhiteSpace(plugin.Category)) Gkms.Sdk.PluginUiText.Wrapped("分类: " + plugin.Category);
-        if (plugin.Tags.Length > 0) Gkms.Sdk.PluginUiText.Wrapped("标签: " + string.Join(" · ", plugin.Tags));
+        var info=PluginSearch.For(plugin);
+        if(info.Category.Length>0) Gkms.Sdk.PluginUiText.Wrapped("分类: "+info.Category);
+        if(info.Tags.Length>0)
+        {
+            ImGui.TextDisabled("标签");
+            ImGui.PushID("tags");
+            foreach(var tag in info.Tags)
+            {
+                ImGuiAppearance.SameLineIfFits(ImGui.CalcTextSize(tag).X+ImGui.GetStyle().FramePadding.X*2);
+                if(ImGui.SmallButton(tag)) tagFilter=tagFilter.Equals(tag,StringComparison.OrdinalIgnoreCase)?"":tag;
+                if(ImGui.IsItemHovered()) ImGui.SetTooltip("仅看具有这个标签的插件");
+            }
+            ImGui.PopID();
+            if(info.Overflow || plugin.MoreTags) ImGui.TextDisabled($"仅显示和检索前 {PluginSearch.TagLimit} 个有效标签");
+        }
         Gkms.Sdk.PluginUiText.Wrapped("来源: " + SourceLabel(offer.Source) + " · " + offer.Source.Name);
         Gkms.Sdk.PluginUiText.Wrapped(offer.Source == LocalSource ? "通过本地安装包安装，尚未关联订阅源。" : offer.Source.Bundled ? "从独立官方插件仓库安装的离线目录；也可配置官方在线索引。" : offer.Source.Url);
         installed.TryGetValue(plugin.Id, out var current);
@@ -185,8 +271,10 @@ internal sealed class PluginRepositoryPanel : IDisposable
         ImGui.Separator(); Gkms.Sdk.PluginUiText.Wrapped(plugin.Description);
         if (!string.IsNullOrWhiteSpace(plugin.ReleaseNotes)) { ImGui.Separator(); Gkms.Sdk.PluginUiText.Wrapped("更新说明\n" + plugin.ReleaseNotes); }
         ImGui.Separator(); ImGui.BeginDisabled(Busy);
-        var compatible = Catalog.Supports(plugin.ApiVersion);
-        if (!compatible) Gkms.Sdk.PluginUiText.Wrapped("此版本需要其他版本的宿主，暂不能安装或更新。");
+        var reason = plugin.CompatibilityError;
+        var compatible = reason == null;
+        if (reason != null) Gkms.Sdk.PluginUiText.Wrapped(reason);
+        else if (plugin.MinimumFrameworkVersion != null) Gkms.Sdk.PluginUiText.Wrapped($"最低框架版本 {plugin.MinimumFrameworkVersion}");
         if (current == null)
         {
             ImGui.BeginDisabled(!compatible);
@@ -217,6 +305,7 @@ internal sealed class PluginRepositoryPanel : IDisposable
     }
     public void DrawSources()
     {
+        if (ShowReadError()) return;
         if (!initialized && !Busy) Refresh();
         ImGui.BeginDisabled(Busy);
         var official = settings.OfficialEnabled;

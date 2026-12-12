@@ -99,8 +99,17 @@ internal sealed class RuntimeControl : IDisposable
                 if (line == null) continue;
                 var request = JsonSerializer.Deserialize<RuntimeRequest>(line, Wire) ?? throw new InvalidDataException("空请求。");
                 var completion = new TaskCompletionSource<RuntimeReply>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var cancellation = requestTimeout.Token;
+                var deadline = Environment.TickCount64 + 15000;
                 host.Enqueue(() =>
                 {
+                    // Unity can stop updating while the manager stays responsive.
+                    // A timed-out operation must not run when the game resumes.
+                    if (cancellation.IsCancellationRequested || Environment.TickCount64 >= deadline)
+                    {
+                        completion.TrySetCanceled(cancellation);
+                        return;
+                    }
                     try
                     {
                         switch (request.Command)
@@ -108,7 +117,7 @@ internal sealed class RuntimeControl : IDisposable
                             case "reload-profile": host.ReloadProfile(); lastWrite = File.GetLastWriteTimeUtc(profile); break;
                             case "reload-resources": host.ReloadResources(request.Plugin ?? "localization"); break;
                             case "status": break;
-                            case "open-panel": (RuntimeClient.OpenPanel ?? throw new InvalidOperationException("游戏内面板尚未初始化。"))(); break;
+                            case "open-panel": (RuntimeClient.OpenPanel ?? throw new InvalidOperationException("插件窗口尚未初始化。"))(); break;
                             default: throw new InvalidDataException("未知运行时命令。");
                         }
                         completion.TrySetResult(new(true, host.DescribeStatus(), host.Active.ToArray()) { Warnings = host.GetWarnings(), States = host.GetStates() });

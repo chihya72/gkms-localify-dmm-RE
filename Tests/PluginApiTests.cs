@@ -155,6 +155,14 @@ internal static class PluginApiTests
         File.WriteAllText(manifestPath, manifest.ToJsonString());
         Check(Catalog.Discover(root, log.Add).Count == 0, "不接受非当前 API");
         manifest["apiVersion"] = PluginApi.Current;
+        manifest["minimumFrameworkVersion"] = "99.0.0";
+        File.WriteAllText(manifestPath, manifest.ToJsonString());
+        using (var host = new PluginHost(game, log.Add))
+        {
+            host.Start(root, profile, work);
+            Check(host.Active.Count == 0 && log.Any(line => line.Contains("99.0.0")), "框架版本不足时不加载插件并报告最低版本");
+        }
+        manifest.Remove("minimumFrameworkVersion");
         manifest["assembly"] = "Missing.dll";
         File.WriteAllText(manifestPath, manifest.ToJsonString());
         using (var host = new PluginHost(game, log.Add)) { host.Start(root, profile, work); Check(host.Active.Count == 0, "缺少 DLL 按插件隔离失败"); }

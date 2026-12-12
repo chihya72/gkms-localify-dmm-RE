@@ -12,6 +12,7 @@ internal static class NativeBridgeTests
         catch(Exception error) { Console.Error.WriteLine(error); return 30; }
     }
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Number();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate nint ObjectPointer();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ObjectCheck(nint value);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int IntCheck(int value);
     private static int textPrefixes, textPostfixes;
@@ -77,6 +78,21 @@ internal static class NativeBridgeTests
         Check(type.GetMethods().All(m=>m!=null) && type.GetFields().All(f=>f!=null) && type.GetConstructors().All(c=>c!=null) &&
             type.GetMethod("Add")!.GetParameters()[0].ParameterType==typeof(int),"caller-owned member/parameter arrays preserve the metadata cache");
         var derived=runtime.FindType("NativeFixture.Runtime","Fixture.DerivedCounter")!;
+        var derivedObject=wrap.Invoke(runtime,new object[]{Function<ObjectPointer>("fixture_derived")()})!;
+        var virtualBase=type.GetMethod("Virtual")!;
+        var declared=(INativeDeclaredMethod)virtualBase;
+        Check((int)virtualBase.Invoke(derivedObject,new object[]{5})! ==105 &&
+            (int)declared.InvokeDeclared(derivedObject,5)! ==15, "explicit base call bypasses virtual override");
+        Check(declared.SharesImplementation(type.GetMethod("Instance")!) &&
+            !declared.SharesImplementation(derived.GetMethod("Virtual",GameMethods.Declared)!), "detect shared base implementation");
+        using (var weak=((INativeWeakReferenceSource)derivedObject).CreateWeakReference())
+        {
+            Check(Equals(weak.Target,derivedObject),"weak handle preserves native identity across wrapper recreation");
+            Function<ActionCall>("fixture_collect_weak_strings")();
+            Check(weak.Target==null,"collected gesture must not resolve to a stale wrapper");
+            weak.Dispose();
+            Check(weak.Target==null,"disposed weak handle");
+        }
         Check(derived.BaseType==type && derived.GetProperty("value")!=null &&
             derived.GetProperty("value",Interop.Members|BindingFlags.DeclaredOnly)==null &&
             derived.GetMethod("Add")==type.GetMethod("Add"),"metadata caches preserve inheritance and DeclaredOnly isolation");

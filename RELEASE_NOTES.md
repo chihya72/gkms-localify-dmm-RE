@@ -1,9 +1,17 @@
 ## 下载
 
-- `Gkms-RE-2.0.7-win-x64.zip`：Windows x64 框架，解压到游戏目录。
-- `Gkms.Sdk.2.0.7.nupkg`：第三方插件开发 SDK，包含入门说明、接口规范和示例；API 等级仍为 2，程序集版本保持 `2.0.0.0`。
+- `Gkms-RE-2.0.8-win-x64.zip`：Windows x64 框架，解压到游戏目录。
+- `Gkms.Sdk.2.0.8.nupkg`：第三方插件开发 SDK，包含入门说明、接口规范和示例；API 等级仍为 2，程序集版本保持 `2.0.0.0`。
 
 ## 本次更新
+
+- 插件支持 `minimumFrameworkVersion`，管理器在安装、单独更新、批量更新和加载时检查最低框架版本。官方默认订阅迁移到新版索引，旧地址继续提供兼容版本。
+- Ctrl+U 打开独立管理窗口。ImGui 铺满客户区，随窗口调整大小。
+- 窗口插件 1.0.5 通过独立订阅更新，需先安装框架 2.0.8。新桥接接口支持调用 Unity 基类实现、跨帧弱引用，供按钮命中、卡片拖动及共用弹窗缩放使用。
+- SDK 编译时检查插件清单。分类必填，限汉化资源、画面与窗口、摄影与镜头、游戏辅助、开发工具、其他。标签可省略，最多 5 个。管理器对旧插件保留兼容，支持多词搜索及标签筛选。
+- 修正插件清理失败的状态报告、重复释放、超时命令补执行以及配置损坏阻断启动的问题。
+
+## 2.0.7 的配置变更
 
 - 参数保存与运行中应用分开处理。单个字段可声明 `requiresRestart: true`；同一次保存中，其余可更新参数立即应用，延后字段保留当前值并显示“待重启”。撤销延后变更或下次启动后清除该状态；实际应用异常仍显示“失败”。
 - 移除详情中的“参数热更新”展示行，保留底层 `ISettingsReloadable` 接口及 `canReloadSettings` 声明；插件热启停和资源热重载仍单独判断。
@@ -16,8 +24,8 @@
 
 ## 升级
 
-从 v2.0.6 升级时，关闭游戏后覆盖框架文件，保留已有配置、插件和资源。插件 API 保持为 2，现有兼容插件无需因本次框架升级重新编译。使用 SDK 2.0.7 新方法、字段级延后生效或统一保存入口的插件须配套框架 2.0.7 或更新版本，不能只更新插件 DLL。更早版本遗留的 `Gkms.Manager.exe`、`Gkms.Manager.dll`、`Gkms.Manager.deps.json` 和 `Gkms.Manager.runtimeconfig.json` 可删除。
+从 v2.0.7 或更早版本升级时，关闭游戏后覆盖框架文件，保留已有配置、插件和资源。插件 API 保持为 2，现有兼容插件无需因本次框架升级重新编译。使用 SDK 2.0.7 新方法、字段级延后生效或统一保存入口的插件须配套框架 2.0.7 或更新版本，不能只更新插件 DLL。更早版本遗留的 `Gkms.Manager.exe`、`Gkms.Manager.dll`、`Gkms.Manager.deps.json` 和 `Gkms.Manager.runtimeconfig.json` 可删除。
 
-[安装说明](https://github.com/chihya72/gkms-localify-dmm-RE/blob/v2.0.7/README.md) · [插件开发入门](https://github.com/chihya72/gkms-localify-dmm-RE/blob/v2.0.7/PLUGIN_GETTING_STARTED.md)
+[安装说明](https://github.com/chihya72/gkms-localify-dmm-RE/blob/v2.0.8/README.md) · [插件开发入门](https://github.com/chihya72/gkms-localify-dmm-RE/blob/v2.0.8/PLUGIN_GETTING_STARTED.md)
 
 验证范围为 Release 构建、14 个官方插件的离线联合回归、SDK 配置与生命周期测试以及独立 DX11 面板交互；不启动游戏，不代表完整游戏内实测。

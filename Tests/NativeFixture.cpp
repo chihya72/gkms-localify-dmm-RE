@@ -82,6 +82,9 @@ Method mEcho{reinterpret_cast<void*>(Echo),"Echo",&cCounter,&tString,{&tString}}
 Method mRef{reinterpret_cast<void*>(Ref),"Ref",&cCounter,&tVoid,{&tRefInt}};
 Method mCtor{reinterpret_cast<void*>(Construct),".ctor",&cCounter,&tVoid,{&tInt},6};
 Method mInstance{reinterpret_cast<void*>(Instance),"Instance",&cCounter,&tInt,{&tInt},6};
+__declspec(noinline) int Override(Counter*,int value,Method*) { return 100+value; }
+Method mVirtual{reinterpret_cast<void*>(Instance),"Virtual",&cCounter,&tInt,{&tInt},0x46};
+Method mOverride{reinterpret_cast<void*>(Override),"Virtual",&cDerived,&tInt,{&tInt},0x46};
 Method mEnum{reinterpret_cast<void*>(Orientation),"Orientation",&cCounter,&tEnum,{&tEnum}};
 Method mTask{reinterpret_cast<void*>(TaskResult),"Task",&cCounter,&tTask,{&tCounter}};
 Method mTaskCtor{reinterpret_cast<void*>(TaskConstruct),".ctor",&cTask,&tVoid,{&tCounter},6};
@@ -107,6 +110,11 @@ struct InitializeMany { InitializeMany() {
         cMany.fields.push_back(&fields[i]); cMany.properties.push_back(&properties[i]);
     }
 } } initializeMany;
+struct VirtualMethods { VirtualMethods() { cCounter.methods.push_back(&mVirtual); cDerived.methods={&mOverride}; } } virtualMethods;
+API Method* il2cpp_object_get_virtual_method(Object* obj,Method* method) {
+    return obj->klass==&cDerived && method==&mVirtual ? &mOverride : method;
+}
+API Object* fixture_derived() { static Counter obj{{&cDerived,nullptr},10,nullptr}; return &obj.object; }
 Class* allClasses[]={&cVoid,&cInt,&cFloat,&cString,&cVec,&cCounter,&cEnum,&cRuntimeType,&cTypeArray,&cTask,&cTaskDefinition,&cAlias,&cByte,&cByteArray,&cMany,&cDerived,&cTmp,&cBool};
 static int metadataReads=0;
 API int fixture_metadata_reads() { return metadataReads; }
@@ -146,7 +154,7 @@ API Type* il2cpp_class_get_type(Class* c) { static std::map<Class*,Type> types; 
 API Object* il2cpp_type_get_object(Type* type) { auto obj=static_cast<TypeObject*>(calloc(1,sizeof(TypeObject))); obj->object.klass=&cRuntimeType; obj->klass=type->klass; return &obj->object; }
 API Class* il2cpp_class_from_system_type(TypeObject* obj) { return obj->klass; }
 API unsigned il2cpp_class_get_flags(Class*) { return 1; }
-API bool il2cpp_class_is_assignable_from(Class* a,Class* b) { return a==b; }
+API bool il2cpp_class_is_assignable_from(Class* a,Class* b) { return a==b || a==b->parent; }
 API int il2cpp_class_value_size(Class* c,unsigned* alignment) { *alignment=4; return c->size; }
 API Method* il2cpp_class_get_methods(Class* c,void** state) { auto index=reinterpret_cast<size_t>(*state); if(index>=c->methods.size())return nullptr; *state=reinterpret_cast<void*>(index+1); return c->methods[index]; }
 API Field* il2cpp_class_get_fields(Class* c,void** state) { auto index=reinterpret_cast<size_t>(*state); if(index>=c->fields.size())return nullptr; *state=reinterpret_cast<void*>(index+1); return c->fields[index]; }
@@ -219,7 +227,7 @@ API Object* il2cpp_runtime_invoke(Method* m,void* obj,void** args,void** excepti
     if(m==&mEcho) return reinterpret_cast<Object*>(reinterpret_cast<decltype(&Echo)>(m->code)(static_cast<String*>(args[0]),m));
     if(m==&mRef) reinterpret_cast<decltype(&Ref)>(m->code)(static_cast<int*>(args[0]),m);
     if(m==&mCtor) reinterpret_cast<decltype(&Construct)>(m->code)(static_cast<Counter*>(obj),*static_cast<int*>(args[0]),m);
-    if(m==&mInstance) { auto result=reinterpret_cast<decltype(&Instance)>(m->code)(static_cast<Counter*>(obj),*static_cast<int*>(args[0]),m); return il2cpp_value_box(&cInt,&result); }
+    if(m==&mInstance || m==&mVirtual || m==&mOverride) { auto result=reinterpret_cast<decltype(&Instance)>(m->code)(static_cast<Counter*>(obj),*static_cast<int*>(args[0]),m); return il2cpp_value_box(&cInt,&result); }
     if(m==&mEnum) { auto result=reinterpret_cast<decltype(&Orientation)>(m->code)(*static_cast<int*>(args[0]),m); return il2cpp_value_box(&cEnum,&result); }
     if(m==&mTask) { auto result=reinterpret_cast<decltype(&TaskResult)>(m->code)(static_cast<Counter*>(args[0]),m); return il2cpp_value_box(&cTask,&result); }
     if(m==&mTaskCtor) reinterpret_cast<decltype(&TaskConstruct)>(m->code)(static_cast<TaskValue*>(obj),static_cast<Counter*>(args[0]),m);

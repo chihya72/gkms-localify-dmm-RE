@@ -28,9 +28,46 @@ $plugins = Join-Path $runtime 'plugins'
 & dotnet @arguments
 if ($LASTEXITCODE -ne 0) { throw "Integration suite failed: $LASTEXITCODE" }
 if ($Overlay) {
+    # Rebuild the same project after changing only its manifest. CoreCompile can
+    # be up-to-date, but the SDK validation must still reject invalid metadata.
+    $probe = Join-Path $work 'probe.plugin.json'
+    $example = Join-Path $PSScriptRoot 'Gkms.ExamplePlugin.csproj'
+    function Test-ManifestCase([hashtable]$Manifest, [string]$ErrorCode = '') {
+        $Manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $probe -Encoding utf8
+        [string[]]$build = @('build', $example, '-c', $Configuration, '--no-restore', '--no-dependencies', '--nologo', '-v', 'quiet', "-p:GkmsPluginManifest=$probe")
+        $output = & dotnet @build
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -ne 0) {
+            if (!$ErrorCode -or ($output -join ' ') -notmatch $ErrorCode) { throw "Unexpected SDK build error: $output" }
+        } elseif ($ErrorCode) { throw "SDK accepted invalid manifest, expected $ErrorCode" }
+    }
+    Test-ManifestCase @{category='汉化资源'}
+    Test-ManifestCase @{category='画面与窗口'; tags=@(); minimumFrameworkVersion='2.0.8'}
+    Test-ManifestCase @{category='摄影与镜头'; tags=@('摄影')}
+    Test-ManifestCase @{category='游戏辅助'; tags=@('HIF','回忆卡','培育')}
+    Test-ManifestCase @{category='开发工具'; tags=@('A','B','C','D','E')}
+    Test-ManifestCase @{} 'GKMS001'
+    Test-ManifestCase @{category='工具'} 'GKMS001'
+    Test-ManifestCase @{category='其他'; tags=@('A') * 6} 'GKMS002'
+    Test-ManifestCase @{category='其他'; tags='HIF'} 'GKMS002'
+    Test-ManifestCase @{category='其他'; tags=@(' ')} 'GKMS002'
+    Test-ManifestCase @{category='其他'; minimumFrameworkVersion='2.0'} 'GKMS004'
+    Test-ManifestCase @{category='其他'; tags=@('A') * 5}
+    Write-Output 'SDK build PASS: six categories, tag limit, minimum framework and incremental rebuilds.'
     $parameters = @{ Configuration = $Configuration; Tests = $true }
     & (Join-Path $repository 'Bridge\Build-Native.ps1') @parameters
     if (-not $? -or $LASTEXITCODE -ne 0) { throw "Native fixture build failed: $LASTEXITCODE" }
+    function Invoke-SpecialistTest([string]$Mode, [string[]]$TestArguments) {
+        [string[]]$testCommand = @($tests, $Mode) + $TestArguments
+        & dotnet @testCommand
+        if ($LASTEXITCODE -ne 0) { throw "$Mode failed: $LASTEXITCODE" }
+    }
+    Invoke-SpecialistTest '--native' @((Join-Path $PSScriptRoot 'obj\native\NativeFixture.dll'))
+    Invoke-SpecialistTest '--window' @($plugins, (Join-Path $work 'window-matrix'))
+    Invoke-SpecialistTest '--review-catalog' @($work)
+    Invoke-SpecialistTest '--review-diagnostics' @($work, $plugins)
+    Invoke-SpecialistTest '--independent-review' @($work, $plugins)
+    Invoke-SpecialistTest '--review-window' @($work, (Join-Path $frameworkStage 'version.dll'), $plugins)
     [string[]]$arguments = @($tests, '--overlay', $plugins, $work)
     & dotnet @arguments
     if ($LASTEXITCODE -ne 0) { throw "Overlay verification failed: $LASTEXITCODE" }

@@ -6,7 +6,7 @@
 
 需要 Windows x64、PowerShell 7 和 .NET SDK 8 或以上。插件编译目标为 `net6.0`；实际使用插件还需要匹配当前 API 的 RE 框架及其运行环境。开发普通 C# 插件不需要编译框架的 C++ 入口，也不需要 BepInEx 或预生成的游戏 interop DLL。
 
-当前 SDK 包为 `Gkms.Sdk.2.0.7.nupkg`，插件清单使用 `apiVersion: 2`。SDK 包版本、API 等级和你自己的插件版本是三个不同的值。使用本版新增方法或字段级重启声明时，运行环境须为框架 2.0.7 或更新版本。
+当前 SDK 包为 `Gkms.Sdk.2.0.8.nupkg`，插件清单使用 `apiVersion: 2`。SDK 包版本、API 等级和你自己的插件版本是三个不同的值。使用 2.0.7 引入的配置方法或字段级重启声明时，运行环境须为框架 2.0.7 或更新版本。
 
 从[框架 Release](https://github.com/chihya72/gkms-localify-dmm-RE/releases/latest) 下载 SDK NuGet 包，放到自己的本地 NuGet 源目录，例如 `D:\PluginWork\sdk-feed`。本地框架构建生成的包位于 `out\sdk`；目前不要假定公共 NuGet 已发布 `Gkms.Sdk`。如果自行构建框架，可在框架仓库运行 `Build.ps1`，具体要求见框架 README。
 
@@ -35,7 +35,7 @@ SDK 包内包含：
     <Version>1.0.0</Version>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Gkms.Sdk" Version="[2.0.7]" ExcludeAssets="runtime" />
+    <PackageReference Include="Gkms.Sdk" Version="[2.0.8]" ExcludeAssets="runtime" />
     <None Update="plugin.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
@@ -96,7 +96,11 @@ public sealed class Options
 }
 ```
 
+SDK 2.0.8 构建时会检查 `plugin.json`。`category` 必须从 **汉化资源、画面与窗口、摄影与镜头、游戏辅助、开发工具、其他** 中选一个，缺失或自定义分类会编译失败。`tags` 可省略或填 0 到 5 个非空字符串，超过 5 个会编译失败，重复项也计数。分类用于分组，标签用于搜索和精确筛选。
+
 `id` 是永久标识，只用小写字母、数字、点和短横线，以字母开头，不以点结尾。建议使用 `作者.插件名`，避免与其他插件重复。`assembly` 必须是包根目录里的 DLL 文件名；`entryPoint` 必须与代码中的完整类型名相同。
+
+依赖新版接口时请在清单增加 `minimumFrameworkVersion`，例如 `"minimumFrameworkVersion": "2.0.8"`。订阅数组也要填同一值的 `MinimumFrameworkVersion`。RE 2.0.8 起会检查最低框架版本，旧管理器不识别此字段。
 
 声明 `settings` 后，框架自动提供配置页，本例不需要自己编写 ImGui。参数存储在框架的 `profile.json` 中，由管理器保存；插件只读取自己的设置。清单默认值与代码属性默认值应保持一致：缺少的设置不会自动补入启动快照。
 
@@ -223,7 +227,7 @@ Write-Output $zipPath
 
 | 现象 | 检查方向 |
 | --- | --- |
-| 找不到 `Gkms.Sdk` 包 | 本地源是否直接包含 `.nupkg`，版本是否为 `2.0.7`；不要假定它已在公共 NuGet 发布 |
+| 找不到 `Gkms.Sdk` 包 | 本地源是否直接包含 `.nupkg`，版本是否为 `2.0.8`；不要假定它已在公共 NuGet 发布 |
 | 找不到插件入口 | DLL 文件名、完整命名空间、公开类型和无参构造函数是否与清单一致 |
 | 已安装但没有问候 | 新安装默认停用；运行验证需已启动游戏并启用插件，查看 `runtime.log` |
 | 参数页没有控件 | `settings` 是否存在且有效；本例不需要声明 `settingsUi` |

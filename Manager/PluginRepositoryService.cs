@@ -9,7 +9,7 @@ internal sealed class PluginRepositoryService
     public PluginRepositoryService(string root) { this.root = Path.GetFullPath(root); client = new(this.root); }
     public Task<RepositoryResult[]> RefreshAsync(CancellationToken token = default) => client.RefreshAsync(token);
     public static PluginOffer[] Updates(IEnumerable<RepositoryResult> results, IReadOnlyDictionary<string, Package> installed, RepositorySettings settings) =>
-        results.SelectMany(r => r.Plugins).Where(o => installed.TryGetValue(o.Plugin.Id, out var current) &&
+        results.SelectMany(r => r.Plugins).Where(o => o.Plugin.CompatibilityError == null && installed.TryGetValue(o.Plugin.Id, out var current) &&
             PluginRepositoryStore.Owns(settings, o.Plugin.Id, o.Source) &&
             PluginVersion.Parse(o.Plugin.Version).CompareTo(PluginVersion.Parse(current.Manifest.Version!)) > 0).ToArray();
     private void CheckSource(PluginSource source) => PluginRepositoryStore.RequireSource(root, source);

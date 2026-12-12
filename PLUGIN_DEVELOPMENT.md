@@ -47,6 +47,8 @@ gakumas-local\re\plugins\Example.Greeting\
 {
   "id": "example.greeting",
   "name": "问候示例",
+  "category": "开发工具",
+  "tags": ["示例", "greeting"],
   "author": "Example developer",
   "version": "1.0.0",
   "description": "在加载时写入问候日志。",
@@ -60,14 +62,30 @@ gakumas-local\re\plugins\Example.Greeting\
 }
 ```
 
-API 2 必填：`id`、`name`、`author`、`version`、`description`、`apiVersion`、`assembly`、`entryPoint`。`version` 使用 `主.次.补丁`，可附预发布及构建标识；它与 SDK API 等级相互独立。`assembly` 必须是包根目录里的 DLL 文件名，不能含路径。新版本保持 ID 不变并递增版本。
+API 2 插件构建必填项包括 `id`、`name`、`category`、`author`、`version`、`description`、`apiVersion`、`assembly`、`entryPoint`。`version` 使用 `主.次.补丁`，可附预发布及构建标识；它与 SDK API 等级相互独立。`assembly` 必须是包根目录里的 DLL 文件名，不能含路径。新版本保持 ID 不变并递增版本。
+
+### 最低框架版本
+
+当插件依赖特定版本新增的运行时接口时，在 `plugin.json` 声明 `"minimumFrameworkVersion": "2.0.8"`。使用三个十进制整数，不带 v、前导零或预发布后缀。SDK 构建时会拒绝错误格式（GKMS004）。不需要限定框架版本的插件可省略此字段。插件 API 等级仍须单独声明。
+
+RE 2.0.8 起，插件库会显示所需版本，禁止不兼容的安装和更新，批量更新会跳过不兼容项。更新前重新读取订阅源，并检查 ZIP 内实际清单。本地 ZIP 安装和启动发现也会检查清单。更早的管理器无法识别新字段，分发时应保留旧客户端可用的兼容索引。
+
+### 分类和标签的编译规则
+
+从 SDK 2.0.8 起，正常引用 NuGet 包后，`dotnet build` 在编译前检查项目根目录的 `plugin.json`。即使只修改了清单，也会重新检查。自定义清单路径可通过项目属性 `GkmsPluginManifest` 指定，应与打包文件一致。
+
+- `category` 必填，只允许 **汉化资源、画面与窗口、摄影与镜头、游戏辅助、开发工具、其他** 六个字符串之一。选择最符合主要用途的一类，无法归类时填 `其他`。缺失、自定义名称、多选或额外空格均导致编译失败（GKMS001）。
+- `tags` 可省略或填空数组，最多 **5 个**非空字符串。按原数组长度计数，重复项也占名额。第 6 项、空白项或错误类型都会导致编译失败（GKMS002）。清单无法读取时报告 GKMS003。
+- 分类用于分组，标签用于搜索及点击精确筛选。例如回忆卡图标插件可填 `"category": "游戏辅助", "tags": ["HIF", "回忆卡", "培育"]`。管理器忽略大小写去重，跳过超过 24 个 Unicode 码点、含控制字符或 `##` 的标签。标签不影响权限、加载顺序或启用状态。
+- 已发布的旧包和外部订阅索引仍兼容。旧分类显示为「其他」或「未分类」，只展示和检索前 5 个有效标签。订阅索引的兼容规则不放宽新插件清单的编译要求。
 
 可选字段：
 
 | 字段 | 含义 |
 | --- | --- |
 | `repositoryUrl` | 作者提供的项目地址；框架不会自动执行或下载它 |
-| `punchline` / `category` / `tags` | 插件库简介、分类及搜索标签；官方 14 个插件均提供，第三方可省略 |
+| `punchline` | 插件库简介 |
+| `tags` | 最多 5 个搜索标签，规则见上文 |
 | `names` | 按语言代码映射显示名，如 `zh-TW`、`en`、`ja`；找不到时用 `name` |
 | `settings` | 配置字段数组；省略等同于无声明字段 |
 | `presets` | `{ "name": "预设名", "values": { ... } }` 数组，只能设置已声明字段 |
@@ -128,7 +146,7 @@ services.Own(subscription); // subscription 实现 IDisposable
 
 ## 6. 配置与通用参数 UI
 
-Ctrl+U 打开的管理面板与「插件配置」页均使用游戏内 Dear ImGui + DX11 覆盖层，不依赖 WinForms。内置插件与第三方插件共用 `IPluginSettingsUi` 加载流程。14 个内置插件在自己的程序集中提供 `Gkms.Plugins.SettingsUi` 入口，继承 SDK 的 `SchemaSettingsUi`，从清单生成控件。第三方可继承它进行扩展，也可完整实现接口，自由编写 ImGui 布局、表格、分页和交互。所有保存入口仍经过同一配置校验。
+Ctrl+U 打开的管理面板与「插件配置」页均使用游戏进程内独立的 Win32 窗口、Dear ImGui 上下文和 DX11 交换链。主面板自动填充客户区。内置插件与第三方插件共用 `IPluginSettingsUi` 加载流程。带参数的官方插件可从清单生成控件，也可提供自定义设置入口。第三方可继承它进行扩展，也可完整实现接口，自由编写 ImGui 布局、表格、分页和交互。所有保存入口仍经过同一配置校验。
 
 支持的 `type`：
 
@@ -204,7 +222,7 @@ public sealed class SettingsUi : IPluginSettingsUi
 
 绘制规则：
 
-- 设置入口在游戏进程的 DX11 Present 渲染线程运行，使用独立程序集加载上下文，不能假定与游戏入口共享静态状态，也不能在绘制线程直接操作 Unity 对象。游戏状态变更通过保存配置或资源重载通道排入 Unity 更新线程。
+- 设置入口在游戏进程的管理窗口线程运行，使用独立程序集加载上下文，不能假定与游戏入口共享静态状态，也不能在绘制线程直接操作 Unity 对象。游戏状态变更通过保存配置或资源重载通道排入 Unity 更新线程。
 - **只在 `Draw` 中调用 ImGui**。宿主拥有上下文、字体、输入、帧循环、DX11 设备与渲染；插件不得调用 `CreateContext`、`DestroyContext`、`NewFrame`、`Render` 或替换全局后端。
 - 自动换行文本使用 `PluginUiText.Wrapped`：按当前可用宽度生成显式换行，避免随附旧原生库在滚动裁剪时将段落文字画入后续控件。插件说明由宿主绘制，通用配置页不重复显示。
 - 宿主提供 ImGui.NET **1.89.2** 及匹配的原生 cimgui。使用 SDK 的依赖版本，不在插件包内复制 ImGui.NET 或 cimgui，也不要替换 DLL；原生结构布局必须一致。
@@ -213,7 +231,7 @@ public sealed class SettingsUi : IPluginSettingsUi
 - 切换插件或释放面板上下文时先取消工作、清空事件和队列、释放 `Own` 资源，再调用设置入口 `Dispose` 并请求卸载程序集。Ctrl+U 隐藏面板会保留当前编辑状态；隐藏期间不调用 Draw。`Dispose` 只做清理；初始化失败也会执行。不要在释放后访问配置服务或继续绘制。
 - 后台不得调用 ImGui 或保存服务。通过 `UiBuilder.Enqueue` 投递，处理停用时的 `ObjectDisposedException`。不要阻塞 UI 线程等待依赖 UI 队列的任务。
 
-目前提供游戏内管理面板及其设置界面扩展，不提供任意插件间 IPC、独立 HUD 绘制接口或第三方自建图形设备服务。所有插件共享宿主的 ImGui.NET 1.89.2/cimgui 上下文；不能自行替换渲染后端或持有交换链后缓冲区。
+目前提供独立管理窗口及其设置界面扩展，不提供任意插件间 IPC、独立 HUD 绘制接口或第三方自建图形设备服务。所有插件共享宿主的 ImGui.NET 1.89.2/cimgui 上下文；不能自行替换渲染后端或持有交换链后缓冲区。
 
 ## 7. 可选资源能力
 
@@ -231,13 +249,13 @@ public sealed class SettingsUi : IPluginSettingsUi
 
 宿主只接受当前 `apiVersion: 2`，全部官方插件、第三方示例及元数据使用同一规则；其他 API 等级在发现阶段被拒绝。
 
-SDK 包版本为 `2.0.7`，程序集版本保持 `2.0.0.0`，API 等级仍为 2。本版增加 `PluginSetting.RequiresRestart`、`JsonElement.Option<T>()` 和通用配置页的 `SchemaSettingsUi.SaveSettings()`；`ISettingsReloadable` 与 `canReloadSettings` 继续保留。旧版 API 2 插件可在新版框架中运行；调用新增方法、使用字段级延后生效或统一保存入口的插件须配套框架 2.0.7 或更新版本，仅 API 等级相同不代表旧宿主拥有新增能力。兼容更新递增包版本，破坏兼容性的接口变更须提升 API 等级并重新编译插件。SDK 包在[框架 Release](https://github.com/chihya72/gkms-localify-dmm-RE/releases/latest) 下载；尚未发布的源码版本可在本地打包。原 DMM 用户配置导入属于资源与业务数据迁移。
+SDK 包版本为 `2.0.8`，程序集版本保持 `2.0.0.0`，API 等级仍为 2。2.0.8 增加清单编译检查、原生基类调用和弱引用支持。使用后两者须配套框架 2.0.8 或更新版本。2.0.7 增加 `PluginSetting.RequiresRestart`、`JsonElement.Option<T>()` 和通用配置页的 `SchemaSettingsUi.SaveSettings()`；`ISettingsReloadable` 与 `canReloadSettings` 继续保留。旧版 API 2 插件可在新版框架中运行；调用新增方法、使用字段级延后生效或统一保存入口的插件须配套框架 2.0.7 或更新版本，仅 API 等级相同不代表旧宿主拥有新增能力。兼容更新递增包版本，破坏兼容性的接口变更须提升 API 等级并重新编译插件。SDK 包在[框架 Release](https://github.com/chihya72/gkms-localify-dmm-RE/releases/latest) 下载；尚未发布的源码版本可在本地打包。原 DMM 用户配置导入属于资源与业务数据迁移。
 
 ## 9. 开始编写自己的插件
 
 仓库提供已参与构建及离线验证的 `Tests\ExamplePlugin.cs`、`Tests\ExampleSettingsUi.cs`、`Tests\example.plugin.json` 和 `Tests\Gkms.ExamplePlugin.csproj`。示例通过 SDK 依赖取得 ImGui.NET，不使用 Host、Bridge、Manager。测试专用 `ContractProbe.cs` 不需要复制到自己的项目。NuGet SDK 包内也附带示例源文件与清单。
 
-独立项目可以直接引用发行包中的 SDK DLL：
+独立项目优先按入门指南引用 `Gkms.Sdk` 2.0.8 NuGet 包，保留 `build` 资产。使用 DLL 或项目引用时，必须同时导入 SDK 的 `Gkms.Sdk.targets`，单独引用 DLL 无法执行编译检查。以下示例使用框架源码构建的 DLL 和配套校验文件。
 
 ```xml
 <Project Sdk="Microsoft.NET.Sdk">
@@ -255,6 +273,7 @@ SDK 包版本为 `2.0.7`，程序集版本保持 `2.0.0.0`，API 等级仍为 2�
     <PackageReference Include="ImGui.NET" Version="[1.89.2]" ExcludeAssets="runtime" />
     <None Update="plugin.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <Import Project="$(GkmsSdkTargets)" />
 </Project>
 ```
 
@@ -262,12 +281,13 @@ SDK 包版本为 `2.0.7`，程序集版本保持 `2.0.0.0`，API 等级仍为 2�
 
 ```powershell
 $sdk = 'D:\gkms-localify-dmm-RE\Sdk\bin\Release\net6.0\Gkms.Sdk.dll'
-[string[]]$arguments = @('build', '.\Example.Greeting.csproj', '-c', 'Release', "-p:GkmsSdkPath=$sdk")
+$targets = Join-Path 'D:\gkms-localify-dmm-RE\Sdk' 'Gkms.Sdk.targets'
+[string[]]$arguments = @('build', '.\Example.Greeting.csproj', "-p:GkmsSdkTargets=$targets", '-c', 'Release', "-p:GkmsSdkPath=$sdk")
 & dotnet @arguments
 if ($LASTEXITCODE -ne 0) { throw "插件构建失败 $LASTEXITCODE" }
 ```
 
-也可从框架本地打包产物安装 `Gkms.Sdk.2.0.7.nupkg`；本仓库不假定该包已发布到公共 NuGet。打包命令在仓库根目录执行：
+也可从框架本地打包产物安装 `Gkms.Sdk.2.0.8.nupkg`；本仓库不假定该包已发布到公共 NuGet。打包命令在仓库根目录执行：
 
 ```powershell
 $project = Join-Path $PWD 'Sdk\Gkms.Sdk.csproj'
@@ -282,6 +302,8 @@ if ($LASTEXITCODE -ne 0) { throw "SDK 打包失败 $LASTEXITCODE" }
 ### 插件订阅源格式与发布
 
 源为 HTTPS JSON 索引，每个 ID 只列一个当前可安装版本。支持数组式 `pluginmaster.json` 和对象式 `index.json`，两者共用订阅、安装、更新、校验和回滚流程。索引须声明 Gkms API 等级，版本使用 SemVer。
+
+数组式索引使用 `MinimumFrameworkVersion`，对象式索引使用 `minimumFrameworkVersion`。插件有最低版本要求时，两种索引都应从包内清单复制同一值。索引省略时仍会检查包内要求，索引已声明但与 ZIP 不一致时拒绝安装。
 
 推荐发布格式：
 

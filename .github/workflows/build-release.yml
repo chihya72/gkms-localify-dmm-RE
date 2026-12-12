@@ -42,6 +42,10 @@ jobs:
           persist-credentials: false
       - name: Build all official plugins against the packaged SDK
         run: |
+          $framework = $PWD.Path
+          $props = [xml](Get-Content -LiteralPath (Join-Path $framework 'Directory.Build.props') -Raw)
+          $env:GkmsSdkUnderTest = [string]$props.Project.PropertyGroup.Version
+          $env:CustomAfterMicrosoftCommonTargets = Join-Path $framework 'Tests\OfficialSdk.targets'
           $parameters = @{ SdkFeed = (Join-Path $PWD 'out\sdk') }
           & (Join-Path $PWD 'out\official-source\Plugins\Build-Repository.ps1') @parameters
           if (-not $? -or $LASTEXITCODE -ne 0) { throw 'Official plugin build failed' }

@@ -1,6 +1,8 @@
 {
   "id": "example.greeting",
   "name": "问候示例",
+  "category": "开发工具",
+  "tags": ["示例", "greeting"],
   "author": "Example developer",
   "version": "1.0.0",
   "description": "只引用 SDK 的最小插件，展示类型化配置和主线程调度。",

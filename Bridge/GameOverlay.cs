@@ -6,19 +6,18 @@ using ImGuiNET;
 
 namespace Gkms.Bridge;
 
-// All ImGui calls, plugin settings callbacks and draw data remain on the Present
+// All ImGui calls, plugin settings callbacks and draw data remain on the manager
 // thread. Game actions are sent to RuntimeControl and run in Unity's Update.
 public sealed unsafe class GameOverlay : IDisposable
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Frame(int width,int height,float dpi,float seconds,int generation);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Start(Frame frame,nint window);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void Toggle(int value);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void Capture(int mouse,int keyboard);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Number();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate nint Pointer();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void Stop();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Read(Input* values,int count);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate nint Font(byte* rgba,int width,int height);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate nint Font(byte* alpha,int width,int height);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Render(Draw* draw);
     [StructLayout(LayoutKind.Sequential)] private struct Input {public uint Message; public nuint WParam; public nint LParam;}
     [StructLayout(LayoutKind.Sequential)] private struct Command {public Vector4 Clip; public nint Texture; public uint Count,Index,Vertex; public nint Callback,List,Original;}
@@ -32,7 +31,11 @@ public sealed unsafe class GameOverlay : IDisposable
     private readonly Action<string> log;
     private readonly Frame frame;
     private readonly Toggle toggle;
-    private readonly Capture capture;
+    private readonly Thread? worker;
+    private List[] lists=Array.Empty<List>();
+    private Command[] commands=Array.Empty<Command>();
+    private float fontDpi;
+    private int renderedFrames;
     private readonly Number capturesInput;
     private readonly Stop stop;
     private readonly Number isOpen;
@@ -46,41 +49,82 @@ public sealed unsafe class GameOverlay : IDisposable
     private OverlayPanel? panel;
     private string lastError="";
     public bool Visible=>isOpen()!=0;
-    public int RenderedFrames {get;private set;}
+    public int RenderedFrames => Volatile.Read(ref renderedFrames);
     public GameOverlay(string root,string nativeLibrary,Action<string> log,nint explicitWindow=0)
     {
         this.root=root; this.log=log; pollCursor=explicitWindow==0;
         var module=NativeLibrary.Load(nativeLibrary);
         T Function<T>(string name) where T:Delegate=>Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(module,name));
         toggle=Function<Toggle>("GkmsOverlaySetOpen"); stop=Function<Stop>("GkmsOverlayStop"); isOpen=Function<Number>("GkmsOverlayIsOpen");
-        capture=Function<Capture>("GkmsOverlaySetInputCapture"); capturesInput=Function<Number>("GkmsOverlayCapturesInput");
-        window=Function<Pointer>("GkmsOverlayWindow"); read=Function<Read>("GkmsOverlayReadInput"); font=Function<Font>("GkmsOverlayFont"); render=Function<Render>("GkmsOverlayRender");
+        capturesInput=Function<Number>("GkmsOverlayCapturesInput");
+        window=Function<Pointer>("GkmsOverlayWindow"); read=Function<Read>("GkmsOverlayReadInput"); font=Function<Font>("GkmsOverlayFontAlpha"); render=Function<Render>("GkmsOverlayRender");
         frame=DrawFrame;
-        var result=Function<Start>("GkmsOverlayStart")(frame,explicitWindow);
-        if(result!=0) throw new InvalidOperationException($"DX11 overlay hook initialization failed: {result}");
+        var start=Function<Start>("GkmsOverlayStart");
+        var loop=Function<Stop>("GkmsOverlayLoop");
+        if(explicitWindow!=0)
+        {
+            // Offline fixtures advance the same renderer one frame at a time.
+            InitializeWindow();
+        }
+        else
+        {
+            var ready=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            worker=new Thread(()=>
+            {
+                try
+                {
+                    InitializeWindow();
+                    ready.SetResult(true);
+                    try { loop(); }
+                    finally { stop(); Destroy(); }
+                }
+                catch(Exception error)
+                {
+                    if(!ready.TrySetException(error)) { try {log("[Error] Manager window: "+error);} catch {} }
+                }
+            }) { IsBackground=true,Name="Gkms settings" };
+            if(OperatingSystem.IsWindows()) worker.SetApartmentState(ApartmentState.STA);
+            worker.Start();
+            ready.Task.GetAwaiter().GetResult();
+        }
         Gkms.Sdk.LiveGameState.InputCapture = () => capturesInput()!=0;
-        log("Dear ImGui game overlay ready. Ctrl+U toggles the in-game panel.");
+        log("Dear ImGui manager ready. Ctrl+U toggles its independent window.");
+        void InitializeWindow()
+        {
+            var result=start(frame,explicitWindow);
+            if(result!=0) throw new InvalidOperationException($"Manager window initialization failed: {result}");
+        }
     }
     public void SetVisible(bool value)=>toggle(value?1:0);
     private int DrawFrame(int width,int height,float dpi,float seconds,int currentGeneration)
     {
         try
         {
-            if(width<=0 || height<=0) return 1;
-            if(context==0 || generation!=currentGeneration)
+            if(width<0) throw new InvalidOperationException("Cannot create the manager DX11 device or swap chain.");
+            if(width==0 || height<=0) return 1;
+            if(context==0)
             {
-                Destroy(); thread=Environment.CurrentManagedThreadId;
+                thread=Environment.CurrentManagedThreadId;
                 context=ImGui.CreateContext(); ImGui.SetCurrentContext(context);
-                ImGuiAppearance.Configure(dpi);
-                var io=ImGui.GetIO(); io.BackendFlags|=ImGuiBackendFlags.RendererHasVtxOffset;
-                io.Fonts.GetTexDataAsRGBA32(out byte* rgba,out int fw,out int fh,out _);
-                var texture=font(rgba,fw,fh);
+                fontDpi=Math.Clamp(dpi,1f,2f);
+                ImGuiAppearance.Configure(fontDpi);
+                ImGui.GetIO().BackendFlags|=ImGuiBackendFlags.RendererHasVtxOffset;
+                panel=new OverlayPanel(root,log);
+                if(lastError.Length>0) {panel.Status=lastError; lastError="";}
+                generation=-1;
+            }
+            if(Environment.CurrentManagedThreadId!=thread) throw new InvalidOperationException("Manager UI thread changed.");
+            ImGui.SetCurrentContext(context);
+            var io=ImGui.GetIO();
+            if(generation!=currentGeneration)
+            {
+                io.Fonts.GetTexDataAsAlpha8(out byte* alpha,out int fw,out int fh,out _);
+                var texture=font(alpha,fw,fh);
                 if(texture==0) throw new InvalidOperationException("Cannot upload ImGui font atlas.");
                 io.Fonts.SetTexID(texture); io.Fonts.ClearTexData();
-                panel=new OverlayPanel(root,log) {Status=lastError}; generation=currentGeneration;
+                generation=currentGeneration;
             }
-            if(Environment.CurrentManagedThreadId!=thread) throw new InvalidOperationException("DX11 Present moved to a different UI thread.");
-            ImGui.SetCurrentContext(context);
+            io.FontGlobalScale=Math.Clamp(dpi,1f,3f)/fontDpi;
             // Dear ImGui's Win32 IME callback uses this HWND to position candidates.
             var viewport=ImGui.GetMainViewport(); viewport.PlatformHandleRaw=window();
             var inputIo=ImGui.GetIO(); inputIo.DisplaySize=new Vector2(width,height); inputIo.DisplayFramebufferScale=Vector2.One; inputIo.DeltaTime=seconds;
@@ -92,8 +136,7 @@ public sealed unsafe class GameOverlay : IDisposable
                 do {count=read(buffer,input.Length); for(int i=0;i<count;i++) InputEvent(input[i]);} while(count==input.Length);
             }
             ImGui.NewFrame(); var open=panel!.Draw(); ImGui.Render();
-            capture(inputIo.WantCaptureMouse?1:0,inputIo.WantCaptureKeyboard?1:0);
-            Submit(ImGui.GetDrawData()); ++RenderedFrames; return open?1:0;
+            Submit(ImGui.GetDrawData()); Interlocked.Increment(ref renderedFrames); return open?1:0;
         }
         catch(Exception error)
         {
@@ -146,19 +189,20 @@ public sealed unsafe class GameOverlay : IDisposable
     };
     private void Submit(ImDrawDataPtr data)
     {
-        var lists=new List[data.CmdListsCount]; var count=0;
-        for(int i=0;i<lists.Length;i++) count+=data.CmdListsRange[i].CmdBuffer.Size;
-        var commands=new Command[count];
+        if(lists.Length<data.CmdListsCount) Array.Resize(ref lists,data.CmdListsCount+8);
+        int count=0;
+        for(int i=0;i<data.CmdListsCount;i++) count+=data.CmdListsRange[i].CmdBuffer.Size;
+        if(commands.Length<count) Array.Resize(ref commands,count+64);
         fixed(List* nativeLists=lists) fixed(Command* nativeCommands=commands)
         {
             int cursor=0;
-            for(int i=0;i<lists.Length;i++)
+            for(int i=0;i<data.CmdListsCount;i++)
             {
                 var list=data.CmdListsRange[i];
                 lists[i]=new List {Vertices=list.VtxBuffer.Data,VertexCount=list.VtxBuffer.Size,Indices=list.IdxBuffer.Data,IndexCount=list.IdxBuffer.Size,Commands=nativeCommands+cursor,CommandCount=list.CmdBuffer.Size};
                 for(int j=0;j<list.CmdBuffer.Size;j++) {var cmd=list.CmdBuffer[j]; commands[cursor++]=new Command {Clip=cmd.ClipRect,Texture=cmd.TextureId,Count=cmd.ElemCount,Index=cmd.IdxOffset,Vertex=cmd.VtxOffset,Callback=cmd.UserCallback,List=(nint)list.NativePtr,Original=(nint)cmd.NativePtr};}
             }
-            var draw=new Draw {Position=data.DisplayPos,Size=data.DisplaySize,Scale=data.FramebufferScale,Count=lists.Length,Lists=nativeLists};
+            var draw=new Draw {Position=data.DisplayPos,Size=data.DisplaySize,Scale=data.FramebufferScale,Count=data.CmdListsCount,Lists=nativeLists};
             var result=render(&draw); if(result!=0) throw new InvalidOperationException($"DX11 overlay draw failed: {result}");
         }
     }
@@ -170,5 +214,12 @@ public sealed unsafe class GameOverlay : IDisposable
         catch(Exception error) {try {log("overlay cleanup: "+error.GetBaseException().Message);} catch { }}
         finally {panel=null; ImGui.DestroyContext(context); context=0;}
     }
-    public void Dispose() {Gkms.Sdk.LiveGameState.InputCapture = null; stop(); Destroy(); GC.KeepAlive(frame);}
+    public void Dispose()
+    {
+        Gkms.Sdk.LiveGameState.InputCapture=null;
+        stop();
+        if(worker==null) Destroy();
+        else if(Thread.CurrentThread!=worker) worker.Join();
+        GC.KeepAlive(frame);
+    }
 }

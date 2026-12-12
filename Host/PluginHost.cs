@@ -106,7 +106,16 @@ public sealed class PluginHost : IDisposable
     {
         // Parse the complete request before touching live callbacks.
         var catalog = Catalog.Discover(packages, message => log("[Warning] " + message));
-        var profile = Catalog.ReadProfile(profileFile, catalog);
+        Profile profile;
+        try { profile = Catalog.ReadProfile(profileFile, catalog); }
+        catch (Exception error) when (!profileApplied && error is JsonException or InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            // Keep the control channel and settings window available. Do not replace the user's file.
+            profileApplied = true;
+            loadErrors["framework"] = "profile.json 无法读取，启动时没有启用插件。请修复文件后重载配置。"+error.GetBaseException().Message;
+            log("[Error] framework: "+loadErrors["framework"]);
+            return;
+        }
         var enabled = profile.Enabled.Distinct(StringComparer.Ordinal).ToArray();
         var initial = !profileApplied;
         profileApplied = true;
@@ -210,10 +219,12 @@ public sealed class PluginHost : IDisposable
             if (package.Manifest.SupportsSettingsReload && (!package.Manifest.SupportsHotEnable || !package.Manifest.SupportsHotDisable) && plugin is not ISettingsReloadable)
                 throw new InvalidDataException("不支持热启停但声明可重载参数的入口必须实现 ISettingsReloadable。");
             plugin.Start(scope);
-            running.Add(new(plugin, scope, loader, package));
-            resourceErrors.Remove(id);
             var warnings = (plugin as IPluginDiagnostics)?.Warnings;
             log(warnings?.Count > 0 ? $"[Warning] {id}: 插件报告问题：{string.Join("；", warnings)}" : $"{id}: 已加载。");
+            // Commit only after Start and diagnostics have finished. A failed instance
+            // must never be reachable again after Stop has unloaded its assembly.
+            resourceErrors.Remove(id);
+            running.Add(new(plugin, scope, loader, package));
             return true;
         }
         catch (Exception error)
@@ -233,14 +244,24 @@ public sealed class PluginHost : IDisposable
         return details.Length == 0 ? active : active + "\n状态说明：\n" + string.Join("\n", details);
     }
 
+    private IReadOnlyList<string> ReadFrameworkWarnings()
+    {
+        try { return framework.Warnings; }
+        catch (Exception error) { return new[] { "读取框架诊断失败。"+error.GetBaseException().Message }; }
+    }
     private Dictionary<string, string[]> GetErrors()
     {
-        var issues = running.SelectMany(p => ((p.Plugin as IPluginDiagnostics)?.Warnings ?? Array.Empty<string>())
+        static string[] ReadWarnings(ILocalifyPlugin plugin)
+        {
+            try { return (plugin as IPluginDiagnostics)?.Warnings?.ToArray() ?? Array.Empty<string>(); }
+            catch (Exception error) { return new[] { "读取插件诊断失败。"+error.GetBaseException().Message }; }
+        }
+        var issues = running.Where(p=>!cleanupErrors.ContainsKey(p.Scope.Id)).SelectMany(p => ReadWarnings(p.Plugin)
             .Select(message => new KeyValuePair<string, string>(p.Scope.Id, message)))
             .Concat(loadErrors).Concat(resourceErrors)
             .Concat(cleanupErrors.Select(p => new KeyValuePair<string, string>(p.Key, "恢复尚未完成，请重试停用。" + p.Value)))
             .Concat(finishingWarnings)
-            .Concat(framework.Warnings.Select(message => new KeyValuePair<string, string>("framework", message)));
+            .Concat(ReadFrameworkWarnings().Select(message => new KeyValuePair<string, string>("framework", message)));
         return issues.GroupBy(p => p.Key).ToDictionary(g => g.Key, g => g.Select(p => p.Value).Distinct().ToArray());
     }
     public Dictionary<string, string[]> GetWarnings() => GetErrors().SelectMany(p => p.Value.Select(message => new KeyValuePair<string, string>(p.Key, message)))
@@ -265,12 +286,20 @@ public sealed class PluginHost : IDisposable
 
     private bool Stop(ILocalifyPlugin? plugin, Scope scope, PluginPackageLoader? loader, bool allowCleanup = false)
     {
-        try { scope.Dispose(); } catch (Exception error) { log($"[Error] {scope.Id}: {error.Message}"); }
-        try { plugin?.Dispose(); }
-        catch (Exception error)
+        // A failed owned resource must not prevent the plugin from restoring its own game state.
+        // Retry only unfinished parts on the next disable.
+        List<string>? failures = null;
+        try { scope.Dispose(); }
+        catch (Exception error) { (failures ??= new()).Add(error.GetBaseException().Message); }
+        if (!scope.PluginDisposed)
         {
-            cleanupErrors[scope.Id] = error.GetBaseException().Message;
-            log($"[Error] {scope.Id}: 停用恢复未完成，保留插件和原状态供重试: {error.Message}");
+            try { plugin?.Dispose(); scope.PluginDisposed = true; }
+            catch (Exception error) { (failures ??= new()).Add(error.GetBaseException().Message); }
+        }
+        if (failures != null)
+        {
+            cleanupErrors[scope.Id] = string.Join("，", failures);
+            log($"[Error] {scope.Id}: 停用恢复未完成，保留插件和原状态供重试: {cleanupErrors[scope.Id]}");
             return false;
         }
         cleanupErrors.Remove(scope.Id);
@@ -293,7 +322,7 @@ public sealed class PluginHost : IDisposable
             }
             catch (Exception error)
             {
-                cleanupScope?.Dispose();
+                try { cleanupScope?.Dispose(); } catch (Exception cleanupError) { log("[Error] "+cleanupError.GetBaseException().Message); }
                 try { cleanup?.Dispose(); } catch (Exception cleanupError) { log("[Error] "+cleanupError.GetBaseException().Message); }
                 finishingWarnings[scope.Id] = error.GetBaseException().Message;
                 log($"[Error] {scope.Id}: 停用后的恢复未完成: {finishingWarnings[scope.Id]}");
@@ -384,6 +413,7 @@ public sealed class PluginHost : IDisposable
         private readonly CancellationTokenSource stopping = new();
         private Action? remove;
         private volatile bool disposed;
+        public bool PluginDisposed { get; set; }
         private readonly int thread = Environment.CurrentManagedThreadId;
         public CancellationToken Stopping { get; }
         public string Id { get; }
@@ -439,16 +469,25 @@ public sealed class PluginHost : IDisposable
         }
         public void Dispose()
         {
-            if (disposed) return;
-            CheckThread();
-            disposed = true;
-            try { stopping.Cancel(); } catch (Exception error) { Log($"[Error] 取消后台工作失败: {error.GetBaseException().Message}"); }
+            if (disposed && patches.Count == 0) return;
+            if (Environment.CurrentManagedThreadId != thread) throw new InvalidOperationException("请在 Unity 线程清理资源。");
+            if (!disposed)
+            {
+                disposed = true;
+                try { stopping.Cancel(); } catch (Exception error) { Log($"[Error] 取消后台工作失败: {error.GetBaseException().Message}"); }
+                stopping.Dispose();
+            }
+            // Children may detach themselves. Only failed releases stay attached for a retry.
+            List<Exception>? failures = null;
             foreach (var patch in patches.AsEnumerable().Reverse().ToArray())
             {
-                try { patch.Dispose(); } catch (Exception e) { Log($"[Error] 移除回调失败: {e.Message}"); }
+                try { patch.Dispose(); }
+                catch (Exception error) { (failures ??= new()).Add(error); continue; }
+                var index = patches.FindLastIndex(item => ReferenceEquals(item, patch));
+                if (index >= 0) patches.RemoveAt(index);
             }
-            patches.Clear(); remove?.Invoke(); remove = null;
-            stopping.Dispose();
+            if (failures != null) throw new AggregateException(failures);
+            remove?.Invoke(); remove = null;
         }
     }
 }

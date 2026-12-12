@@ -37,13 +37,13 @@ public sealed class Entry : IGameServices,IAdvancedGameServices
         try
         {
             // Resolve the same cimgui core used by plugin settings, with a single
-            // in-game context. No Windows Forms or external GUI process is loaded.
+            // dedicated UI thread. The manager runs inside the game process.
             var imgui=NativeLibrary.Load(Path.Combine(root,"runtimes","win-x64","native","cimgui.dll"));
             NativeLibrary.SetDllImportResolver(typeof(ImGuiNET.ImGui).Assembly,(name,_,_)=>name is "cimgui" or "cimgui.dll"?imgui:IntPtr.Zero);
             overlay=new GameOverlay(root,Path.Combine(game,"version.dll"),Log);
             RuntimeClient.OpenPanel=()=>overlay.SetVisible(true);
         }
-        catch(Exception error) { Log("[Error] Game overlay unavailable: "+error); }
+        catch(Exception error) { Log("[Error] Manager window unavailable: "+error); }
         Log("Runtime started.");
     }
     [UnmanagedCallersOnly]

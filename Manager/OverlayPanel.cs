@@ -46,8 +46,17 @@ internal sealed class OverlayPanel : IDisposable
         foreach(var (id,update) in updates.ToArray())
             if(!update.Busy && (!catalog.TryGetValue(id,out var package) || package.Directory!=update.PackageDirectory))
             {update.Dispose(); updates.Remove(id);}
-        enabled=Catalog.ReadProfile(Path.Combine(root,"profile.json"),catalog).Enabled.ToHashSet();
-        observedProfile = File.Exists(Path.Combine(root,"profile.json")) ? File.ReadAllText(Path.Combine(root,"profile.json")) : "";
+        var path=Path.Combine(root,"profile.json");
+        try
+        {
+            observedProfile=File.Exists(path)?File.ReadAllText(path):"";
+            enabled=Catalog.ReadProfile(path,catalog).Enabled.ToHashSet();
+        }
+        catch(Exception error) when(error is System.Text.Json.JsonException or InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            observedProfile=null;
+            issues.Add("请修复 profile.json 后重新加载配置。"+error.GetBaseException().Message);
+        }
         foreach(var id in pending.Keys.Where(id=>!catalog.ContainsKey(id) && !enabled.Contains(id)).ToArray()) pending.Remove(id);
         status=string.Join("\n",issues);
         repositories?.SyncLocal();
@@ -109,22 +118,31 @@ internal sealed class OverlayPanel : IDisposable
                     Runtime("status");
                 }
             }
-            catch (Exception error) { status = error.GetBaseException().Message; }
+            catch (Exception error) { status = "profile.json 读取失败。"+error.GetBaseException().Message; }
         }
         repositories.Process();
         foreach(var update in updates.Values) update.ProcessUpdates();
         var io=ImGui.GetIO();
-        var available=Vector2.Max(new Vector2(100,120),io.DisplaySize-new Vector2(24));
-        ImGui.SetNextWindowSizeConstraints(Vector2.Min(new Vector2(520,360),available),available);
-        ImGui.SetNextWindowSize(new Vector2(Math.Min(1100,io.DisplaySize.X-24),Math.Min(760,io.DisplaySize.Y-24)),ImGuiCond.FirstUseEver);
-        ImGui.SetNextWindowPos(io.DisplaySize*.5f,ImGuiCond.FirstUseEver,new Vector2(.5f));
-        bool open=true;
-        if(!ImGui.Begin(WindowTitle,ref open,ImGuiWindowFlags.NoSavedSettings)) {ImGui.End(); return open;}
-        ImGui.SetWindowPos(ImGuiAppearance.VisiblePosition(ImGui.GetWindowPos(), ImGui.GetWindowSize(), io.DisplaySize));
+        ImGui.SetNextWindowPos(Vector2.Zero,ImGuiCond.Always);
+        ImGui.SetNextWindowSize(io.DisplaySize,ImGuiCond.Always);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize,0f);
+        var draw=ImGui.Begin(WindowTitle,ImGuiWindowFlags.NoTitleBar|ImGuiWindowFlags.NoResize|ImGuiWindowFlags.NoCollapse|ImGuiWindowFlags.NoMove|
+            ImGuiWindowFlags.NoSavedSettings|ImGuiWindowFlags.NoBringToFrontOnFocus);
+        ImGui.PopStyleVar();
+        if(!draw) {ImGui.End(); return true;}
         ImGuiAppearance.ModalCenter=ImGui.GetWindowPos()+ImGui.GetWindowSize()*.5f;
         ImGui.TextDisabled("Ctrl+U  ·  Dear ImGui"); ImGui.SameLine();
-        ImGui.SetNextItemWidth(90); var language=Array.IndexOf(UiText.Languages,UiText.Language);
-        if(ImGui.Combo("##language",ref language,UiText.Languages,UiText.Languages.Length)) {CloseSettings(); UiText.Select(UiText.Languages[language]);}
+        ImGui.SetNextItemWidth(Math.Max(90,ImGui.GetFontSize()*5));
+        if(ImGui.BeginCombo("##language",UiText.Language))
+        {
+            foreach(var language in UiText.Languages)
+            {
+                if(ImGui.Selectable(language,language==UiText.Language) && language!=UiText.Language)
+                {CloseSettings(); UiText.Select(language);}
+                if(language==UiText.Language) ImGui.SetItemDefaultFocus();
+            }
+            ImGui.EndCombo();
+        }
         ImGui.Separator();
         if(ImGui.BeginTabBar("manager-pages"))
         {
@@ -137,7 +155,7 @@ internal sealed class OverlayPanel : IDisposable
             ImGui.EndTabBar();
         }
         ImGui.End();
-        DrawConfirmations(); picker.Draw(); outputLog.Draw(); return open;
+        DrawConfirmations(); picker.Draw(); outputLog.Draw(); return true;
     }
     private void DrawInstalled()
     {
@@ -155,14 +173,17 @@ internal sealed class OverlayPanel : IDisposable
         ImGui.SameLine(); if(ImGui.Button(UiText.T("输出日志","輸出日誌","Output logs","ログ出力"))) outputLog.Open();
         ImGui.EndDisabled();
         ImGui.Separator();
-        var width=Math.Clamp(ImGui.GetContentRegionAvail().X*.36f,190,360);
+        var width=Math.Clamp(ImGui.GetContentRegionAvail().X*.36f,190,Math.Max(360,ImGui.GetFontSize()*18));
         ImGui.BeginChild("plugins",new Vector2(width,-75),true);
         ImGui.SetNextItemWidth(-1); ImGui.InputTextWithHint("##filter",UiText.T("搜索插件","搜尋插件","Search plugins","プラグイン検索"),ref filter,256);
         ImGui.BeginDisabled(busy);
-        foreach(var id in catalog.Keys.Union(enabled).OrderBy(id=>id))
+        var words=PluginSearch.Words(filter);
+        int Rank(string id) => catalog.TryGetValue(id,out var entry)?PluginSearch.For(entry.Manifest).Rank(words):
+            words.All(w=>id.Contains(w,StringComparison.OrdinalIgnoreCase))?1:-1;
+        var ids=catalog.Keys.Union(enabled).OrderBy(id=>id);
+        foreach(var id in words.Length==0 ? ids.AsEnumerable() : ids.Select(id=>(id,rank:Rank(id))).Where(x=>x.rank>=0).OrderBy(x=>x.rank).Select(x=>x.id))
         {
             var package=catalog.GetValueOrDefault(id); var name=package?.Manifest.DisplayName(UiText.Language)??id+" (?)";
-            if(filter.Length>0 && !name.Contains(filter,StringComparison.OrdinalIgnoreCase) && !id.Contains(filter,StringComparison.OrdinalIgnoreCase)) continue;
             ImGui.PushID(id);
             var on=pending.GetValueOrDefault(id,enabled.Contains(id));
             if(ImGui.Checkbox("##enabled",ref on)) {if(on==enabled.Contains(id)) pending.Remove(id); else pending[id]=on;}

@@ -1,0 +1,50 @@
+<Project>
+  <UsingTask TaskName="GkmsValidateManifest" TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <ManifestPath ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.Runtime.Serialization.Json" />
+      <Using Namespace="System.Xml.Linq" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Linq" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        try
+        {
+            using var reader = JsonReaderWriterFactory.CreateJsonReader(System.Text.Encoding.UTF8.GetBytes(File.ReadAllText(ManifestPath)), System.Xml.XmlDictionaryReaderQuotas.Max);
+            var manifest = XElement.Load(reader);
+            var categories = manifest.Elements().Where(p => string.Equals(p.Name.LocalName, "category", StringComparison.OrdinalIgnoreCase)).ToArray();
+            var allowed = new[] { "汉化资源", "画面与窗口", "摄影与镜头", "游戏辅助", "开发工具", "其他" };
+            if (categories.Length != 1 || (string)categories[0].Attribute("type") != "string" ||
+                !allowed.Contains((string)categories[0].Value))
+                Log.LogError(null, "GKMS001", null, ManifestPath, 0, 0, 0, 0,
+                    "category 必须填写，且只能是 " + string.Join("、", allowed) + " 之一。");
+            var versions = manifest.Elements().Where(p => string.Equals(p.Name.LocalName, "minimumFrameworkVersion", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (versions.Length > 0 && (versions.Length != 1 || (string)versions[0].Attribute("type") != "string" ||
+                !Version.TryParse(versions[0].Value, out var v) || v.Build < 0 || v.Revision >= 0 || v.ToString() != versions[0].Value))
+                Log.LogError(null, "GKMS004", null, ManifestPath, 0, 0, 0, 0, "minimumFrameworkVersion 必须使用主.次.补丁格式，例如 2.0.8。");
+            var fields = manifest.Elements().Where(p => string.Equals(p.Name.LocalName, "tags", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (fields.Length > 0)
+            {
+                var tags = fields[0].Elements().ToArray();
+                if (fields.Length != 1 || (string)fields[0].Attribute("type") != "array" || tags.Length > 5 ||
+                    tags.Any(t => (string)t.Attribute("type") != "string" || string.IsNullOrWhiteSpace(t.Value)))
+                    Log.LogError(null, "GKMS002", null, ManifestPath, 0, 0, 0, 0,
+                        "tags 必须是最多包含 5 个非空字符串的数组，重复项也计数。");
+            }
+        }
+        catch (Exception error)
+        {
+            Log.LogError(null, "GKMS003", null, ManifestPath, 0, 0, 0, 0, "无法读取插件清单 " + error.Message);
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="GkmsCheckPluginManifest" BeforeTargets="CoreCompile" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <GkmsPluginManifest Condition="'$(GkmsPluginManifest)' == ''">$(MSBuildProjectDirectory)\plugin.json</GkmsPluginManifest>
+    </PropertyGroup>
+    <GkmsValidateManifest ManifestPath="$(GkmsPluginManifest)" />
+  </Target>
+</Project>

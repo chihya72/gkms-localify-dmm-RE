@@ -6,6 +6,21 @@ using Gkms.Plugins.Localization;
 using HarmonyLib;
 
 Console.OutputEncoding = System.Text.Encoding.UTF8;
+if (args.Length == 2 && args[0] == "--review-catalog")
+{
+    IndependentReview.SearchReview(args[1]);
+    return 0;
+}
+if (args.Length == 4 && args[0] == "--review-window")
+{
+    IndependentReview.WindowReview(args[1],args[2],args[3]);
+    return 0;
+}
+if (args.Length == 3 && args[0] is "--independent-review" or "--review-diagnostics")
+{
+    IndependentReview.Run(args[1],args[2],args[0]=="--review-diagnostics");
+    return 0;
+}
 if (args.Length == 3 && args[0] == "--repository-source")
 {
     PluginRepositoryTests.VerifySourceAsync(args[1], args[2]).GetAwaiter().GetResult();

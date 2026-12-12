@@ -24,9 +24,21 @@ internal sealed class LiveStateObserver : ILocalifyPlugin
             Watch(method, nameof(Setting));
         var actor = context.FindType("campus-submodule.Runtime", "Campus.Common.CampusActorAnimation");
         Watch(actor?.GetMethods(GameMethods.Declared).SingleOrDefault(m => m.Name == "Setup" && m.GetParameters() is [_, { ParameterType.Name: "CampusActorAnimationInitializeData" }]), nameof(Setting));
-        Watch(context.Find("Assembly-CSharp", "Campus.Live.LiveScenePresenter", "SetLyricsActive", "System.Boolean"), nameof(Setting));
+        var lyrics = context.Find("Assembly-CSharp", "Campus.Live.LiveScenePresenter", "SetLyricsActive", "System.Boolean");
+        Watch(lyrics, nameof(Setting));
+        foreach (var type in new[] { actor, lyrics?.DeclaringType, quality }.OfType<Type>().Distinct())
+        {
+            foreach (var end in type.GetMethods(GameMethods.Declared).Where(m =>
+                m.Name is "OnDestroy" or "Dispose" && !m.IsStatic && !m.ContainsGenericParameters &&
+                m.ReturnType == typeof(void) && m.GetParameters().Length == 0))
+            {
+                try { Watch(end, nameof(Release), postfix: true); }
+                catch (Exception error) { context.Log(PluginLogLevel.Warning, $"无法观察 {type.Name}.{end.Name}。{error.Message}"); }
+            }
+        }
     }
     public static void Setting(object __instance, object[] __args, MethodBase __originalMethod) =>
         LiveGameState.Record(__instance, (MethodInfo)__originalMethod, __args);
+    public static void Release(object __instance) { if (__instance != null) LiveGameState.Forget(__instance); }
     public void Dispose() { LiveGameState.Clear(); }
 }
