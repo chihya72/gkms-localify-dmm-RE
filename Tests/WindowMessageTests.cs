@@ -123,7 +123,7 @@ internal static class WindowMessageTests
             // Framework CI can run against the previous official checkout during an upgrade.
             var installed = Catalog.Discover(packages, logs.Add)["window"].Manifest;
             if (Version.Parse(installed.Version!) >= new Version(1,0,5))
-                InputMatrix(host, profile, window, quality, logs);
+                InputMatrix(host, profile, window, quality, logs, Version.Parse(installed.Version!) >= new Version(1,0,6));
             else Console.WriteLine($"Window {installed.Version}: input matrix requires 1.0.5 or later.");
             Check(!logs.Any(line => line.Contains("Native hook") || line.Contains("无法接入")), string.Join("\n", logs));
             Console.WriteLine($"Window messages PASS: F11, repeat filtering, maximize, disable restore, actual monitor count={monitors.Count}.");
@@ -131,7 +131,7 @@ internal static class WindowMessageTests
         finally { DestroyWindow(window); GC.KeepAlive(procedure); }
     }
 
-    private static void InputMatrix(PluginHost host, string profile, nint window, Campus.Common.CampusQualityManager quality, List<string> logs)
+    private static void InputMatrix(PluginHost host, string profile, nint window, Campus.Common.CampusQualityManager quality, List<string> logs, bool uniform)
     {
         var input = new Campus.Common.CampusInputModule();
         var schedule = new Campus.InGame.Schedule.ScheduleScreenStepView();
@@ -146,6 +146,13 @@ internal static class WindowMessageTests
         var content = sheet._sheetRoot;
         var handle = new Campus.Common.StandAloneWindow.WindowHandle();
         var controller = new Campus.Common.ScreenOrientationControllerBase();
+        var owner = new UnityEngine.GameObject();
+        owner.Add(sheet);
+        scaler.transform.parent = owner.transform;
+        var container = new UnityEngine.GameObject();
+        container.Add(sheet._canvas);
+        content.parent = container.transform;
+        var bounds = new Qua.UI.UIContentArea();
         sheet.Initialize();
         gesture.Caster = new();
         void Configure(string orientation, bool resizable)
@@ -191,7 +198,13 @@ internal static class WindowMessageTests
             content.rect = new(0,0,6000,6000);
             content.Preferred = new(0,1800);
             scaler.HandleScaleWithScreenSize();
-            Check(Near(scaler.Scale,.5f*scale) && scaler.Pixels==93,"height including reserved gap");
+            float expected = 1080f * scale / 1920;
+            Check(Near(scaler.Scale, uniform ? expected : .5f*scale) && scaler.Pixels==93,"landscape sheet scale");
+            if (uniform)
+            {
+                bounds.UpdateRect(content, content);
+                Check(bounds.HitMin==.4f && bounds.HitMax==.8f && bounds._minAspect==1 && bounds._maxAspect==2, "scoped bounds");
+            }
             area.Scale = scaler.Scale;
             foreach (float x in new[]{-360,0,360})
             {
@@ -201,10 +214,10 @@ internal static class WindowMessageTests
             }
             content.Preferred = new(0,500);
             scaler.HandleScaleWithScreenSize();
-            Check(Near(scaler.Scale,scale),"restore after shrinking sheet");
+            Check(Near(scaler.Scale,uniform ? expected : scale),"short sheet");
             content.Minimum = new(3840,0);
             scaler.HandleScaleWithScreenSize();
-            Check(Near(scaler.Scale,.5f*scale),"minimum width fit");
+            Check(Near(scaler.Scale,uniform ? expected : .5f*scale),"wide sheet");
             content.Minimum = default;
         }
         gesture.Position = new(730,280);
@@ -240,8 +253,26 @@ internal static class WindowMessageTests
         Check(schedule.Hit==-22,"failed projection leaves game input intact");
         content.Preferred = new(0,2000);
         var count = scaler.OriginalCalls;
+        if (uniform)
+        {
+            var toast = new UnityEngine.GameObject();
+            toast.Add(new Campus.Common.ToastManager());
+            scaler.transform.parent = toast.transform;
+            bounds.UpdateRect(content,content);
+            Check(bounds.HitMax==.7f,"reparented toast");
+            var loading = new UnityEngine.GameObject();
+            loading.Add(new Campus.Common.LoadingViewBase { _canvasAutoDirectionTarget = bounds });
+            loading.transform.parent = container.transform;
+            bounds.transform.parent = loading.transform;
+            content.parent = loading.transform;
+            bounds.UpdateRect(content,content);
+            Check(bounds.HitMax==.8f,"wrapped loading area");
+            scaler.OnDisable();
+            scaler.transform.parent = null;
+        }
         sheet.isActiveAndEnabled = false;
         scaler.HandleScaleWithScreenSize();
+        scaler.transform.parent = owner.transform;
         sheet.isActiveAndEnabled = true;
         canvas.targetDisplay=1;
         scaler.HandleScaleWithScreenSize();

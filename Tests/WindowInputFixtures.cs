@@ -5,8 +5,17 @@ namespace UnityEngine
 {
     public class Component : Object
     {
+        private Transform? node;
+        public Transform transform => this as Transform ?? (node ??= new Transform());
+        public object? GetComponent(Type type) => transform.gameObject?.GetComponent(type);
         public UI.GraphicRaycaster? Caster;
-        public Component? GetComponentInParent(Type type) => type.IsInstanceOfType(Caster) ? Caster : null;
+        public object? GetComponentInParent(Type type)
+        {
+            if (type.IsInstanceOfType(Caster)) return Caster;
+            for (var t = transform; t != null; t = t.parent)
+                if (t.GetComponent(type) is { } value) return value;
+            return null;
+        }
     }
     public class Behaviour : Component
     {
@@ -37,6 +46,8 @@ namespace UnityEngine.UI
     }
     public class CanvasScaler : Behaviour
     {
+        [MethodImpl(MethodImplOptions.NoInlining)] public void OnDisable() { }
+        public int m_UiScaleMode = 1;
         public Canvas m_Canvas = new();
         public Vector2 m_ReferenceResolution = new(1920,1080);
         public int m_ScreenMatchMode = 1;
@@ -57,6 +68,12 @@ namespace UnityEngine.UI
 }
 namespace Qua.UI
 {
+    public class UIContentArea : Behaviour
+    {
+        public float _minAspect = 1, _maxAspect = 2, HitMin, HitMax;
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public void UpdateRect(RectTransform rect, RectTransform root) => (HitMin, HitMax) = (_minAspect, _maxAspect);
+    }
     public class LongTapGesture : Behaviour
     {
         public Vector2 Position { get; set; }
@@ -71,9 +88,12 @@ namespace Campus.Common
         [MethodImpl(MethodImplOptions.NoInlining)]
         public override MouseState GetMousePointerEventData(int id) { DmmCalls++; return new(id, "DMM"); }
     }
+    public class CampusCanvasScaler : UnityEngine.UI.CanvasScaler { }
+    public class ToastManager : Behaviour { }
+    public class LoadingViewBase : Behaviour { public Qua.UI.UIContentArea? _canvasAutoDirectionTarget; }
     public class CampusCanvas : Behaviour
     {
-        public UnityEngine.UI.CanvasScaler _canvasScaler = new();
+        public UnityEngine.UI.CanvasScaler _canvasScaler = new CampusCanvasScaler();
         public Canvas _canvas;
         public CampusCanvas() => _canvas = _canvasScaler.m_Canvas;
     }

@@ -17,7 +17,7 @@ namespace UnityEngine
         }
     }
     public record struct Vector2(float x, float y);
-    public partial class Transform : Object
+    public partial class Transform : Component
     {
         public Transform? parent { get; set; }
         public GameObject? gameObject { get; set; }
